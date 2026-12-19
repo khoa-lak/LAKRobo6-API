@@ -6,13 +6,16 @@ Located inside LAKRobo6-API/backend/
 """
 import os
 import re
+import sys
 import json
 import time
 import shutil
 import base64
 import asyncio
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Response
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Response, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,20 +31,40 @@ from .kinematics.dh_lakrobo6 import (
     get_link_offsets,
     set_link_offsets,
     reset_link_offsets,
+    get_sim_home_offsets,
+    set_sim_home_offsets,
+    validate_joint_limits,
 )
 from .kinematics.forward import forward_kinematics
 from .kinematics.inverse import inverse_kinematics
 from .kinematics.trajectory import plan_move_j, plan_move_l
-from .kinematics.collision_planner import plan_collision_free_joint_path
+from .kinematics.collision_planner import (
+    plan_collision_free_joint_path,
+    check_configuration_collision,
+    check_trajectory_collision,
+)
 from .communication.serial_manager import serial_manager
 from .postprocessor.gcode_exporter import export_to_gcode, export_to_stm32_stream
 
-app = FastAPI(title="LAKRobo6 3D OLP Studio", version="2.2.0")
+MAX_STL_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
+SAFE_MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+runtime_lock = threading.RLock()
+server_loop = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global server_loop
+    server_loop = asyncio.get_running_loop()
+    yield
+
+
+app = FastAPI(title="LAKRobo6 3D OLP Studio", version="2.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -56,9 +79,61 @@ async def disable_static_cache(request: Request, call_next):
     return response
 
 # ----------------- Persistent Multi-Model Robot Storage ----------------- #
-APP_DIR = Path(__file__).resolve().parent.parent
-USER_DATA_DIR = APP_DIR / "user_data"
+def _resolve_resource_dir() -> Path:
+    """Read-only bundled assets directory (works in dev and PyInstaller frozen mode)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_user_data_dir(resource_dir: Path) -> Path:
+    """
+    Writable persistent user data directory:
+    - Env override: LAKROBO6_DATA_DIR
+    - Portable frozen mode: <exe_dir>/user_data when <exe_dir>/portable.flag exists
+    - Installed frozen mode: %APPDATA%/LAKRobo6/user_data (safe even under Program Files)
+    - Dev mode: <repo_root>/user_data
+    """
+    env_dir = os.environ.get("LAKROBO6_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "portable.flag").exists():
+            return exe_dir / "user_data"
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "LAKRobo6" / "user_data"
+        return Path.home() / ".lakrobo6" / "user_data"
+
+    return resource_dir / "user_data"
+
+
+def _seed_default_user_data(resource_dir: Path, user_data_dir: Path):
+    """On first launch of a frozen build, copy bundled default models/settings if absent."""
+    if not getattr(sys, "frozen", False):
+        return
+    seed_dir = resource_dir / "default_user_data"
+    if not seed_dir.exists():
+        return
+    try:
+        for src in seed_dir.rglob("*"):
+            rel = src.relative_to(seed_dir)
+            dst = user_data_dir / rel
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            elif not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+    except Exception:
+        pass
+
+
+APP_DIR = _resolve_resource_dir()
+USER_DATA_DIR = _resolve_user_data_dir(APP_DIR)
 MODELS_DIR = USER_DATA_DIR / "robot_models"
+EXPORTS_DIR = USER_DATA_DIR / "exports"
 STATE_FILE = USER_DATA_DIR / "active_state.json"
 MOTOR_SETTINGS_FILE = USER_DATA_DIR / "motor_settings.json"
 
@@ -67,12 +142,36 @@ LEGACY_STL_DIR = USER_DATA_DIR / "robot_stls"
 LEGACY_PROFILE_FILE = USER_DATA_DIR / "robot_profile.json"
 
 USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+_seed_default_user_data(APP_DIR, USER_DATA_DIR)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
+EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _slugify(name: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_\-]+", "_", name.strip()).strip("_").lower()
     return s or f"robot_{int(time.time())}"
+
+
+def _validate_model_id(model_id: str) -> str:
+    clean = (model_id or "").strip()
+    if not clean or not SAFE_MODEL_ID_RE.match(clean):
+        raise HTTPException(status_code=400, detail=f"Invalid model_id: {model_id!r}")
+    resolved = (MODELS_DIR / clean).resolve()
+    try:
+        resolved.relative_to(MODELS_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Path traversal detected in model_id")
+    return clean
+
+
+def _load_sim_home_offsets_from_disk():
+    if MOTOR_SETTINGS_FILE.exists():
+        try:
+            data = json.loads(MOTOR_SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sim_home_offset"), list):
+                set_sim_home_offsets(data["sim_home_offset"])
+        except Exception:
+            pass
 
 
 def _ensure_default_models():
@@ -160,6 +259,11 @@ def _load_model_into_runtime(model_id: str) -> dict:
     else:
         reset_link_offsets()
 
+    if isinstance(data.get("sim_home_offsets"), list) and len(data["sim_home_offsets"]) >= 6:
+        set_sim_home_offsets(data["sim_home_offsets"])
+    else:
+        _load_sim_home_offsets_from_disk()
+
     saved_stls = {}
     stl_dir = model_dir / "stls"
     link_offsets = get_link_offsets()
@@ -184,6 +288,8 @@ def _load_model_into_runtime(model_id: str) -> dict:
         "joint_limits": dh_lakrobo6.JOINT_LIMITS_DEG,
         "saved_stls": saved_stls,
         "tcp_offset": data.get("tcp_offset", {"x": 0, "y": 0, "z": 65, "roll": 0, "pitch": 0, "yaw": 0}),
+        "sim_home_offsets": get_sim_home_offsets(),
+        "has_custom_sim_home": isinstance(data.get("sim_home_offsets"), list) and len(data["sim_home_offsets"]) >= 6,
         "workcell_objects": data.get("workcell_objects", []),
         "waypoints": data.get("waypoints", []),
         "saved_trajectories": data.get("saved_trajectories", [])
@@ -216,6 +322,8 @@ def _save_active_model_to_disk(extra_data: dict = None, model_id: str = None, mo
         "waypoints": existing.get("waypoints", []),
         "saved_trajectories": existing.get("saved_trajectories", [])
     }
+    if "sim_home_offsets" in existing:
+        meta["sim_home_offsets"] = existing["sim_home_offsets"]
     if extra_data:
         meta.update(extra_data)
 
@@ -224,7 +332,8 @@ def _save_active_model_to_disk(extra_data: dict = None, model_id: str = None, mo
     return model_id
 
 
-# Initialize active model on server startup
+# Initialize active model and motor sim offsets on server startup
+_load_sim_home_offsets_from_disk()
 _load_model_into_runtime(_get_active_model_id())
 
 active_websockets: list[WebSocket] = []
@@ -234,6 +343,14 @@ def on_serial_rx(line: str):
     if server_loop and server_loop.is_running():
         asyncio.run_coroutine_threadsafe(
             broadcast_ws({"type": "serial_rx", "data": line}),
+            server_loop
+        )
+
+
+def on_serial_disconnect(port: str | None):
+    if server_loop and server_loop.is_running():
+        asyncio.run_coroutine_threadsafe(
+            broadcast_ws({"type": "serial_disconnected", "port": port}),
             server_loop
         )
 
@@ -248,16 +365,58 @@ async def broadcast_ws(message: dict):
 
 
 serial_manager.rx_callbacks.append(on_serial_rx)
-server_loop = None
-
-
-@app.on_event("startup")
-async def on_startup():
-    global server_loop
-    server_loop = asyncio.get_event_loop()
+serial_manager.on_disconnect_callbacks.append(on_serial_disconnect)
 
 
 # ----------------- USB & G-code REST Endpoints ----------------- #
+
+@app.get("/api/paths")
+def get_library_paths():
+    active_id = _get_active_model_id()
+    is_portable = getattr(sys, "frozen", False) and (Path(sys.executable).resolve().parent / "portable.flag").exists()
+    return {
+        "user_data_dir": str(USER_DATA_DIR.resolve()),
+        "models_dir": str(MODELS_DIR.resolve()),
+        "exports_dir": str(EXPORTS_DIR.resolve()),
+        "active_model_dir": str((MODELS_DIR / active_id).resolve()),
+        "active_model_stls_dir": str((MODELS_DIR / active_id / "stls").resolve()),
+        "is_portable": is_portable,
+    }
+
+
+class OpenFolderRequest(BaseModel):
+    target: str = "models"
+
+
+@app.post("/api/open_folder")
+def open_library_folder_api(req: OpenFolderRequest):
+    active_id = _get_active_model_id()
+    mapping = {
+        "user_data": USER_DATA_DIR,
+        "models": MODELS_DIR,
+        "exports": EXPORTS_DIR,
+        "active_model": MODELS_DIR / active_id,
+    }
+    folder = mapping.get((req.target or "models").lower(), MODELS_DIR).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        os.startfile(str(folder))
+        return {"success": True, "path": str(folder)}
+    except Exception as e:
+        return {"success": False, "error": str(e), "path": str(folder)}
+
+
+@app.get("/api/status")
+def get_system_status():
+    return {
+        "active_model_id": _get_active_model_id(),
+        "serial": serial_manager.get_status(),
+        "sim_home_offset": get_sim_home_offsets(),
+        "joint_limits": dh_lakrobo6.JOINT_LIMITS_DEG,
+        "user_data_dir": str(USER_DATA_DIR.resolve()),
+        "models_dir": str(MODELS_DIR.resolve()),
+    }
+
 
 @app.get("/api/ports")
 def get_ports():
@@ -297,14 +456,35 @@ def emergency_stop():
 class StreamRequest(BaseModel):
     waypoints: list[dict]
     mode: str = "gcode"
+    apply_hw_sign: bool = True
+    speed: float = 100.0
 
 
 @app.post("/api/stream")
 def stream_waypoints(req: StreamRequest):
+    if serial_manager.estop_active:
+        return {"success": False, "error": "E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi truyền chương trình.", "lines_queued": 0}
+
+    # Safety soft-limit validation on APP joint angles BEFORE applying hardware signs
+    limit_errors = []
+    for idx, wp in enumerate(req.waypoints):
+        joints = wp.get("joints")
+        if isinstance(joints, list) and len(joints) >= 6:
+            ok, violations = validate_joint_limits(joints)
+            if not ok:
+                limit_errors.append(f"Điểm #{idx + 1}: " + ", ".join(violations))
+    if limit_errors:
+        return {
+            "success": False,
+            "error": "Phát hiện điểm vượt giới hạn khớp (Soft Limit): " + " | ".join(limit_errors[:5]),
+            "violations": limit_errors,
+            "lines_queued": 0
+        }
+
     if req.mode == "stm32_ascii":
-        cmds = export_to_stm32_stream(req.waypoints)
+        cmds = export_to_stm32_stream(req.waypoints, apply_hw_sign=req.apply_hw_sign)
     else:
-        gcode_text = export_to_gcode(req.waypoints)
+        gcode_text = export_to_gcode(req.waypoints, speed=req.speed, apply_hw_sign=req.apply_hw_sign)
         cmds = [line for line in gcode_text.splitlines() if line.strip() and not line.strip().startswith(";")]
     success = serial_manager.stream_program(cmds)
     return {"success": success, "lines_queued": len(cmds)}
@@ -312,13 +492,14 @@ def stream_waypoints(req: StreamRequest):
 
 class ExportRequest(BaseModel):
     waypoints: list[dict]
-    speed: float = 1000.0
+    speed: float = 100.0
     program_name: str = "LAKROBO6_JOB"
+    apply_hw_sign: bool = False
 
 
 @app.post("/api/export_gcode")
 def export_gcode_endpoint(req: ExportRequest):
-    gcode = export_to_gcode(req.waypoints, req.speed, req.program_name)
+    gcode = export_to_gcode(req.waypoints, req.speed, req.program_name, apply_hw_sign=req.apply_hw_sign)
     return {"gcode": gcode}
 
 
@@ -328,6 +509,7 @@ class AvoidanceRequest(BaseModel):
     obstacles: list[dict]
     dh_table: list[dict] | None = None
     tcp_offset: list[float] | None = None
+    sim_home_offsets: list[float] | None = None
     safety_margin_mm: float = 15.0
     link_radii: list[float] | None = None
     max_iters: int = 2000
@@ -338,6 +520,7 @@ class AvoidanceRequest(BaseModel):
 @app.post("/api/plan_avoidance")
 def plan_avoidance_endpoint(req: AvoidanceRequest):
     dh = req.dh_table if req.dh_table else get_dh_table_deg()
+    sim_off = req.sim_home_offsets if req.sim_home_offsets is not None else get_sim_home_offsets()
     res = plan_collision_free_joint_path(
         req.start_joints,
         req.goal_joints,
@@ -348,9 +531,50 @@ def plan_avoidance_endpoint(req: AvoidanceRequest):
         max_iters=req.max_iters,
         link_radii=req.link_radii,
         time_budget_sec=req.time_budget_sec,
-        floor_z_mm=req.floor_z_mm
+        floor_z_mm=req.floor_z_mm,
+        sim_home_offsets=sim_off
     )
     return res
+
+
+class CollisionCheckRequest(BaseModel):
+    joints: list[float] | None = None
+    waypoints: list[dict] | None = None
+    obstacles: list[dict]
+    dh_table: list[dict] | None = None
+    tcp_offset: list[float] | None = None
+    sim_home_offsets: list[float] | None = None
+    safety_margin_mm: float = 15.0
+    link_radii: list[float] | None = None
+    floor_z_mm: float = 5.0
+
+
+@app.post("/api/check_collision")
+def check_collision_endpoint(req: CollisionCheckRequest):
+    dh = req.dh_table if req.dh_table else get_dh_table_deg()
+    sim_off = req.sim_home_offsets if req.sim_home_offsets is not None else get_sim_home_offsets()
+    if req.waypoints is not None:
+        return check_trajectory_collision(
+            waypoints=req.waypoints,
+            dh_table=dh,
+            obstacles=req.obstacles,
+            tcp_offset=req.tcp_offset,
+            safety_margin_mm=req.safety_margin_mm,
+            link_radii=req.link_radii,
+            floor_z_mm=req.floor_z_mm,
+            sim_home_offsets=sim_off,
+        )
+    q = req.joints if req.joints is not None else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    return check_configuration_collision(
+        joints_deg=q,
+        dh_table=dh,
+        obstacles=req.obstacles,
+        tcp_offset=req.tcp_offset,
+        safety_margin_mm=req.safety_margin_mm,
+        link_radii=req.link_radii,
+        floor_z_mm=req.floor_z_mm,
+        sim_home_offsets=sim_off,
+    )
 
 
 @app.get("/api/robot_info")
@@ -390,7 +614,9 @@ def list_robot_models():
 
 @app.get("/api/models/{model_id}")
 def get_and_activate_model(model_id: str):
-    profile = _load_model_into_runtime(model_id)
+    safe_id = _validate_model_id(model_id)
+    with runtime_lock:
+        profile = _load_model_into_runtime(safe_id)
     return {"success": True, **profile}
 
 
@@ -400,6 +626,7 @@ class SaveModelRequest(BaseModel):
     dh_table: list[dict]
     link_offsets: list[dict]
     tcp_offset: dict | None = None
+    sim_home_offsets: list[float] | None = None
     copy_stls_from_active: bool = True
     workcell_objects: list[dict] | None = None
     waypoints: list[dict] | None = None
@@ -408,74 +635,86 @@ class SaveModelRequest(BaseModel):
 
 @app.post("/api/models/save")
 def save_robot_model(req: SaveModelRequest):
-    prev_active_id = _get_active_model_id()
-    target_id = req.model_id.strip() if req.model_id and req.model_id.strip() else _slugify(req.model_name)
+    with runtime_lock:
+        prev_active_id = _get_active_model_id()
+        target_id = _validate_model_id(req.model_id) if req.model_id and req.model_id.strip() else _slugify(req.model_name)
 
-    target_dir = MODELS_DIR / target_id
-    target_stl_dir = target_dir / "stls"
-    target_stl_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = MODELS_DIR / target_id
+        target_stl_dir = target_dir / "stls"
+        target_stl_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy existing STL files from previous active model if saving as a new model
-    if req.copy_stls_from_active and target_id != prev_active_id:
-        src_stl_dir = MODELS_DIR / prev_active_id / "stls"
-        if src_stl_dir.exists():
-            for i in range(7):
-                s = src_stl_dir / f"link_{i}.stl"
-                d = target_stl_dir / f"link_{i}.stl"
-                if s.exists() and not d.exists():
-                    shutil.copy2(s, d)
+        # Copy existing STL files from previous active model if saving as a new model
+        if req.copy_stls_from_active and target_id != prev_active_id:
+            src_stl_dir = MODELS_DIR / prev_active_id / "stls"
+            if src_stl_dir.exists():
+                for i in range(7):
+                    s = src_stl_dir / f"link_{i}.stl"
+                    d = target_stl_dir / f"link_{i}.stl"
+                    if s.exists() and not d.exists():
+                        shutil.copy2(s, d)
 
-    set_dh_table_deg(req.dh_table)
-    set_link_offsets(req.link_offsets)
-    extra = {}
-    if req.tcp_offset is not None:
-        extra["tcp_offset"] = req.tcp_offset
-    if req.workcell_objects is not None:
-        extra["workcell_objects"] = req.workcell_objects
-    if req.waypoints is not None:
-        extra["waypoints"] = req.waypoints
-    if req.saved_trajectories is not None:
-        extra["saved_trajectories"] = req.saved_trajectories
-    _save_active_model_to_disk(extra_data=extra or None, model_id=target_id, model_name=req.model_name)
+        set_dh_table_deg(req.dh_table)
+        set_link_offsets(req.link_offsets)
+        extra = {}
+        if req.tcp_offset is not None:
+            extra["tcp_offset"] = req.tcp_offset
+        if req.sim_home_offsets is not None and len(req.sim_home_offsets) >= 6:
+            extra["sim_home_offsets"] = [float(v) for v in req.sim_home_offsets[:6]]
+            set_sim_home_offsets(extra["sim_home_offsets"])
+        if req.workcell_objects is not None:
+            extra["workcell_objects"] = req.workcell_objects
+        if req.waypoints is not None:
+            extra["waypoints"] = req.waypoints
+        if req.saved_trajectories is not None:
+            extra["saved_trajectories"] = req.saved_trajectories
+        _save_active_model_to_disk(extra_data=extra or None, model_id=target_id, model_name=req.model_name)
 
-    profile = _load_model_into_runtime(target_id)
+        profile = _load_model_into_runtime(target_id)
     return {"success": True, **profile}
 
 
 @app.post("/api/models/{model_id}/stl/{link_index}")
 async def upload_model_stl(model_id: str, link_index: int, request: Request, filename: str = ""):
+    safe_id = _validate_model_id(model_id)
     if link_index < 0 or link_index > 6:
         return {"success": False, "error": "Invalid link index (0..6)"}
     body = await request.body()
     if not body:
         return {"success": False, "error": "Empty STL body"}
+    if len(body) > MAX_STL_BYTES:
+        raise HTTPException(status_code=413, detail="STL file exceeds 100 MB limit")
 
-    model_dir = MODELS_DIR / model_id
+    safe_filename = Path(filename).name if filename else f"link_{link_index}.stl"
+    model_dir = MODELS_DIR / safe_id
     stl_dir = model_dir / "stls"
     stl_dir.mkdir(parents=True, exist_ok=True)
 
     stl_path = stl_dir / f"link_{link_index}.stl"
     stl_path.write_bytes(body)
 
-    offsets = get_link_offsets()
-    offsets[link_index]["stl_file"] = filename or f"link_{link_index}.stl"
-    offsets[link_index]["deleted"] = False
-    set_link_offsets(offsets)
-    _save_active_model_to_disk(model_id=model_id)
+    with runtime_lock:
+        offsets = get_link_offsets()
+        offsets[link_index]["stl_file"] = safe_filename
+        offsets[link_index]["deleted"] = False
+        set_link_offsets(offsets)
+        _save_active_model_to_disk(model_id=safe_id)
 
     return {
         "success": True,
-        "model_id": model_id,
+        "model_id": safe_id,
         "link_index": link_index,
-        "filename": offsets[link_index]["stl_file"],
+        "filename": safe_filename,
         "size": len(body),
-        "url": f"/api/models/{model_id}/stl/{link_index}?t={int(stl_path.stat().st_mtime)}"
+        "url": f"/api/models/{safe_id}/stl/{link_index}?t={int(stl_path.stat().st_mtime)}"
     }
 
 
 @app.get("/api/models/{model_id}/stl/{link_index}")
 def get_model_stl(model_id: str, link_index: int):
-    stl_path = MODELS_DIR / model_id / "stls" / f"link_{link_index}.stl"
+    safe_id = _validate_model_id(model_id)
+    if link_index < 0 or link_index > 6:
+        raise HTTPException(status_code=400, detail="Invalid link index (0..6)")
+    stl_path = MODELS_DIR / safe_id / "stls" / f"link_{link_index}.stl"
     if not stl_path.exists():
         return Response(status_code=404, content="STL not found")
     return FileResponse(str(stl_path), media_type="application/sla", filename=f"link_{link_index}.stl")
@@ -484,9 +723,10 @@ def get_model_stl(model_id: str, link_index: int):
 @app.delete("/api/models/{model_id}/stl/{link_index}")
 def delete_single_model_part(model_id: str, link_index: int):
     """Deletes a single Part (both its saved STL file on disk and hides/removes its 3D block)."""
+    safe_id = _validate_model_id(model_id)
     if link_index < 0 or link_index > 6:
         return {"success": False, "error": "Invalid link index (0..6)"}
-    stl_path = MODELS_DIR / model_id / "stls" / f"link_{link_index}.stl"
+    stl_path = MODELS_DIR / safe_id / "stls" / f"link_{link_index}.stl"
     if stl_path.exists():
         try:
             stl_path.unlink()
@@ -500,110 +740,151 @@ def delete_single_model_part(model_id: str, link_index: int):
         except Exception:
             pass
 
-    offsets = get_link_offsets()
-    offsets[link_index]["stl_file"] = None
-    offsets[link_index]["deleted"] = True
-    offsets[link_index]["dx"] = 0.0
-    offsets[link_index]["dy"] = 0.0
-    offsets[link_index]["dz"] = 0.0
-    offsets[link_index]["rx"] = 0.0
-    offsets[link_index]["ry"] = 0.0
-    offsets[link_index]["rz"] = 0.0
-    offsets[link_index]["scale"] = 1.0
-    set_link_offsets(offsets)
-    _save_active_model_to_disk(model_id=model_id)
-    return {"success": True, **_load_model_into_runtime(model_id)}
+    with runtime_lock:
+        offsets = get_link_offsets()
+        offsets[link_index]["stl_file"] = None
+        offsets[link_index]["deleted"] = True
+        offsets[link_index]["dx"] = 0.0
+        offsets[link_index]["dy"] = 0.0
+        offsets[link_index]["dz"] = 0.0
+        offsets[link_index]["rx"] = 0.0
+        offsets[link_index]["ry"] = 0.0
+        offsets[link_index]["rz"] = 0.0
+        offsets[link_index]["scale"] = 1.0
+        set_link_offsets(offsets)
+        _save_active_model_to_disk(model_id=safe_id)
+        return {"success": True, **_load_model_into_runtime(safe_id)}
 
 
 @app.post("/api/models/{model_id}/clear_all")
 def clear_all_model_parts(model_id: str):
     """Deletes all pre-existing 3D blocks and imported STL files in the model, leaving a blank 3D workspace."""
-    stl_dir = MODELS_DIR / model_id / "stls"
+    safe_id = _validate_model_id(model_id)
+    stl_dir = MODELS_DIR / safe_id / "stls"
     if stl_dir.exists():
         shutil.rmtree(stl_dir, ignore_errors=True)
         stl_dir.mkdir(parents=True, exist_ok=True)
     if LEGACY_STL_DIR.exists():
         shutil.rmtree(LEGACY_STL_DIR, ignore_errors=True)
 
-    offsets = reset_link_offsets()
-    for i in range(7):
-        offsets[i]["deleted"] = True
-        offsets[i]["stl_file"] = None
-    set_link_offsets(offsets)
-    _save_active_model_to_disk(model_id=model_id)
-    return {"success": True, **_load_model_into_runtime(model_id)}
+    with runtime_lock:
+        offsets = reset_link_offsets()
+        for i in range(7):
+            offsets[i]["deleted"] = True
+            offsets[i]["stl_file"] = None
+        set_link_offsets(offsets)
+        _save_active_model_to_disk(model_id=safe_id)
+        return {"success": True, **_load_model_into_runtime(safe_id)}
 
 
 @app.post("/api/models/{model_id}/restore_defaults")
 def restore_default_model_blocks(model_id: str):
     """Restores the 7 sample LAKRobo6 3D blocks."""
-    offsets = get_link_offsets()
-    for i in range(7):
-        offsets[i]["deleted"] = False
-    set_link_offsets(offsets)
-    _save_active_model_to_disk(model_id=model_id)
-    return {"success": True, **_load_model_into_runtime(model_id)}
+    safe_id = _validate_model_id(model_id)
+    with runtime_lock:
+        offsets = get_link_offsets()
+        for i in range(7):
+            offsets[i]["deleted"] = False
+        set_link_offsets(offsets)
+        _save_active_model_to_disk(model_id=safe_id)
+        return {"success": True, **_load_model_into_runtime(safe_id)}
 
 
 @app.delete("/api/models/{model_id}")
 def delete_robot_model(model_id: str):
+    safe_id = _validate_model_id(model_id)
     other_models = [
         d.name for d in sorted(MODELS_DIR.iterdir())
-        if d.is_dir() and (d / "model.json").exists() and d.name != model_id
+        if d.is_dir() and (d / "model.json").exists() and d.name != safe_id
     ]
     if not other_models:
         # If deleting the only remaining model (e.g. lakrobo6_default), clear all its parts & STLs so 3D view is empty!
-        return clear_all_model_parts(model_id)
+        return clear_all_model_parts(safe_id)
 
-    target_dir = MODELS_DIR / model_id
+    target_dir = MODELS_DIR / safe_id
     if target_dir.exists():
         shutil.rmtree(target_dir, ignore_errors=True)
 
     next_model_id = other_models[0]
-    profile = _load_model_into_runtime(next_model_id)
+    with runtime_lock:
+        profile = _load_model_into_runtime(next_model_id)
     return {"success": True, **profile}
 
 
-@app.get("/api/models/{model_id}/export_bundle")
-def export_model_bundle(model_id: str):
-    """Exports the complete robot model (including all 7 binary STL files encoded in base64 + DH + offsets) into a single .robot.json file."""
-    model_dir = MODELS_DIR / model_id
+def _build_model_bundle_dict(safe_id: str) -> dict | None:
+    model_dir = MODELS_DIR / safe_id
     meta_file = model_dir / "model.json"
     if not meta_file.exists():
-        return Response(status_code=404, content="Model not found")
+        return None
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     stls_b64 = {}
     stl_dir = model_dir / "stls"
+    link_offsets_meta = meta.get("link_offsets", DEFAULT_LINK_OFFSETS)
     for i in range(7):
         p = stl_dir / f"link_{i}.stl"
         if p.exists() and p.stat().st_size > 0:
+            fname = link_offsets_meta[i].get("stl_file") if i < len(link_offsets_meta) else None
             stls_b64[str(i)] = {
-                "filename": meta.get("link_offsets", DEFAULT_LINK_OFFSETS)[i].get("stl_file") or f"link_{i}.stl",
+                "filename": fname or f"link_{i}.stl",
                 "data_b64": base64.b64encode(p.read_bytes()).decode("ascii")
             }
 
-    bundle = {
+    return {
         "format": "LAKROBO6_ROBOT_MODEL_BUNDLE_V1",
-        "model_id": meta.get("id", model_id),
-        "model_name": meta.get("name", model_id),
+        "model_id": meta.get("id", safe_id),
+        "model_name": meta.get("name", safe_id),
         "dh_table": meta.get("dh_table", get_dh_table_deg()),
-        "link_offsets": meta.get("link_offsets", get_link_offsets()),
+        "link_offsets": link_offsets_meta,
         "tcp_offset": meta.get("tcp_offset", {"x": 0, "y": 0, "z": 65, "roll": 0, "pitch": 0, "yaw": 0}),
         "stls_base64": stls_b64,
         "workcell_objects": meta.get("workcell_objects", []),
         "waypoints": meta.get("waypoints", []),
         "saved_trajectories": meta.get("saved_trajectories", [])
     }
+
+
+@app.get("/api/models/{model_id}/export_bundle")
+def export_model_bundle(model_id: str):
+    """Exports the complete robot model (including all 7 binary STL files encoded in base64 + DH + offsets) into a single .robot.json file."""
+    safe_id = _validate_model_id(model_id)
+    bundle = _build_model_bundle_dict(safe_id)
+    if bundle is None:
+        return Response(status_code=404, content="Model not found")
     return JSONResponse(content=bundle)
 
 
-@app.post("/api/models/import_bundle")
-async def import_model_bundle(request: Request):
-    """Imports a .robot.json bundle file containing embedded STL files, DH table, and link offsets."""
-    body = await request.json()
-    model_name = body.get("model_name") or body.get("robot") or f"Robot Imported {time.strftime('%H:%M')}"
-    model_id = _slugify(body.get("model_id") or model_name)
+class ExportToPathRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/models/{model_id}/export_to_path")
+def export_model_bundle_to_path(model_id: str, req: ExportToPathRequest):
+    """Writes the complete .robot.json bundle directly to the user-selected file path on disk (for native Save As dialog)."""
+    safe_id = _validate_model_id(model_id)
+    raw_path = (req.path or "").strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="Empty target path")
+    target = Path(raw_path)
+    if not str(target).lower().endswith((".robot.json", ".json")):
+        target = target.with_name(target.name + ".robot.json")
+    bundle = _build_model_bundle_dict(safe_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="Model not found")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {"success": True, "path": str(target), "size": target.stat().st_size}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def _import_model_bundle_dict(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Bundle root must be a JSON object")
+
+    model_name = str(body.get("model_name") or body.get("robot") or f"Robot Imported {time.strftime('%H:%M')}")
+    model_id = _slugify(str(body.get("model_id") or model_name))
     # Avoid overwriting default if importing custom
     if model_id == "lakrobo6_default" and body.get("model_name"):
         model_id = _slugify(model_name)
@@ -615,31 +896,85 @@ async def import_model_bundle(request: Request):
     dh_table = body.get("dh_table", DEFAULT_DH_TABLE_DEG)
     link_offsets = body.get("link_offsets", DEFAULT_LINK_OFFSETS)
     tcp_offset = body.get("tcp_offset", {"x": 0, "y": 0, "z": 65, "roll": 0, "pitch": 0, "yaw": 0})
+    if not isinstance(dh_table, list) or len(dh_table) != 6:
+        raise HTTPException(status_code=400, detail="Invalid dh_table (must have 6 rows)")
+    if not isinstance(link_offsets, list) or len(link_offsets) != 7:
+        raise HTTPException(status_code=400, detail="Invalid link_offsets (must have 7 rows)")
 
     stls_b64 = body.get("stls_base64", {})
-    for idx_str, stl_obj in stls_b64.items():
-        i = int(idx_str)
-        if 0 <= i <= 6 and "data_b64" in stl_obj:
-            raw_bytes = base64.b64decode(stl_obj["data_b64"])
-            (stl_dir / f"link_{i}.stl").write_bytes(raw_bytes)
-            if i < len(link_offsets):
-                link_offsets[i]["stl_file"] = stl_obj.get("filename", f"link_{i}.stl")
+    if isinstance(stls_b64, dict):
+        for idx_str, stl_obj in stls_b64.items():
+            try:
+                i = int(idx_str)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i <= 6 and isinstance(stl_obj, dict) and "data_b64" in stl_obj:
+                try:
+                    raw_bytes = base64.b64decode(stl_obj["data_b64"])
+                except Exception:
+                    raise HTTPException(status_code=400, detail=f"Invalid base64 STL data for link {i}")
+                if len(raw_bytes) > MAX_STL_BYTES:
+                    raise HTTPException(status_code=413, detail=f"STL for link {i} exceeds 100 MB limit")
+                (stl_dir / f"link_{i}.stl").write_bytes(raw_bytes)
+                link_offsets[i]["stl_file"] = Path(str(stl_obj.get("filename", f"link_{i}.stl"))).name
 
-    set_dh_table_deg(dh_table)
-    set_link_offsets(link_offsets)
-    _save_active_model_to_disk(
-        extra_data={
-            "tcp_offset": tcp_offset,
-            "workcell_objects": body.get("workcell_objects", []),
-            "waypoints": body.get("waypoints", []),
-            "saved_trajectories": body.get("saved_trajectories", [])
-        },
-        model_id=model_id,
-        model_name=model_name
-    )
-
-    profile = _load_model_into_runtime(model_id)
+    with runtime_lock:
+        set_dh_table_deg(dh_table)
+        set_link_offsets(link_offsets)
+        _save_active_model_to_disk(
+            extra_data={
+                "tcp_offset": tcp_offset,
+                "workcell_objects": body.get("workcell_objects", []),
+                "waypoints": body.get("waypoints", []),
+                "saved_trajectories": body.get("saved_trajectories", [])
+            },
+            model_id=model_id,
+            model_name=model_name
+        )
+        profile = _load_model_into_runtime(model_id)
     return {"success": True, **profile}
+
+
+@app.post("/api/models/import_bundle")
+async def import_model_bundle(request: Request):
+    """Imports a .robot.json bundle file containing embedded STL files, DH table, and link offsets."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON bundle")
+    return _import_model_bundle_dict(body)
+
+
+class ImportFromPathRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/models/import_from_path")
+def import_model_bundle_from_path(req: ImportFromPathRequest):
+    """Reads and imports a .robot.json (or model.json) file directly from disk."""
+    raw_path = (req.path or "").strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="Empty path")
+    p = Path(raw_path)
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {raw_path}")
+    try:
+        body = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON file: {e}")
+
+    # Support opening a model.json directly from user_data/robot_models/<id>/model.json
+    if "stls_base64" not in body and p.name == "model.json" and (p.parent / "stls").exists():
+        model_id = p.parent.name
+        try:
+            safe_id = _validate_model_id(model_id)
+            if (MODELS_DIR / safe_id / "model.json").resolve() == p.resolve():
+                with runtime_lock:
+                    profile = _load_model_into_runtime(safe_id)
+                return {"success": True, **profile}
+        except Exception:
+            pass
+    return _import_model_bundle_dict(body)
 
 
 # ----------------- Legacy / Active Profile Endpoints ----------------- #
@@ -657,11 +992,12 @@ class WaypointsSaveRequest(BaseModel):
 
 @app.post("/api/models/waypoints")
 def save_model_waypoints(req: WaypointsSaveRequest):
-    target_id = req.model_id.strip() if req.model_id and req.model_id.strip() else _get_active_model_id()
+    target_id = _validate_model_id(req.model_id) if req.model_id and req.model_id.strip() else _get_active_model_id()
     extra = {"waypoints": req.waypoints}
     if req.saved_trajectories is not None:
         extra["saved_trajectories"] = req.saved_trajectories
-    _save_active_model_to_disk(extra_data=extra, model_id=target_id)
+    with runtime_lock:
+        _save_active_model_to_disk(extra_data=extra, model_id=target_id)
     return {"success": True, "model_id": target_id, "count": len(req.waypoints)}
 
 
@@ -677,16 +1013,18 @@ class DHUpdateRequest(BaseModel):
 
 @app.post("/api/dh_config")
 def update_dh_config(req: DHUpdateRequest):
-    updated_dh = set_dh_table_deg(req.dh_table)
-    if req.link_offsets is not None:
-        set_link_offsets(req.link_offsets)
-    if req.save_to_disk:
-        extra = {}
-        if req.tcp_offset is not None:
-            extra["tcp_offset"] = req.tcp_offset
-        if req.workcell_objects is not None:
-            extra["workcell_objects"] = req.workcell_objects
-        _save_active_model_to_disk(extra_data=extra or None, model_id=req.model_id, model_name=req.model_name)
+    with runtime_lock:
+        updated_dh = set_dh_table_deg(req.dh_table)
+        if req.link_offsets is not None:
+            set_link_offsets(req.link_offsets)
+        if req.save_to_disk:
+            safe_target = _validate_model_id(req.model_id) if req.model_id and req.model_id.strip() else None
+            extra = {}
+            if req.tcp_offset is not None:
+                extra["tcp_offset"] = req.tcp_offset
+            if req.workcell_objects is not None:
+                extra["workcell_objects"] = req.workcell_objects
+            _save_active_model_to_disk(extra_data=extra or None, model_id=safe_target, model_name=req.model_name)
     return {
         "success": True,
         "model_id": _get_active_model_id(),
@@ -698,8 +1036,9 @@ def update_dh_config(req: DHUpdateRequest):
 
 @app.post("/api/dh_reset")
 def reset_dh_config():
-    updated_dh = reset_dh_table_deg()
-    _save_active_model_to_disk()
+    with runtime_lock:
+        updated_dh = reset_dh_table_deg()
+        _save_active_model_to_disk()
     return {
         "success": True,
         "dh_table": updated_dh,
@@ -710,7 +1049,7 @@ def reset_dh_config():
 
 @app.post("/api/robot_stl/{link_index}")
 async def upload_robot_stl(link_index: int, request: Request, filename: str = "", model_id: str = ""):
-    target_model = model_id.strip() if model_id.strip() else _get_active_model_id()
+    target_model = _validate_model_id(model_id) if model_id.strip() else _get_active_model_id()
     return await upload_model_stl(target_model, link_index, request, filename)
 
 
@@ -753,6 +1092,8 @@ async def save_motor_settings_api(request: Request):
         data = await request.json()
         USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         MOTOR_SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if isinstance(data, dict) and isinstance(data.get("sim_home_offset"), list):
+            set_sim_home_offsets(data["sim_home_offset"])
         return {"success": True}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -772,17 +1113,19 @@ async def websocket_endpoint(websocket: WebSocket):
             if msg_type == "fk":
                 joints = data.get("joints", [0, 0, 0, 0, 0, 0])
                 tcp_offset = data.get("tcp_offset", [0, 0, 0, 0, 0, 0])
-                res = forward_kinematics(joints, tcp_offset)
+                sim_off = data.get("sim_home_offsets")
+                res = forward_kinematics(joints, tcp_offset, sim_home_offsets=sim_off)
                 await websocket.send_json({"type": "fk_result", "data": res})
 
             elif msg_type == "ik":
                 pose = data.get("pose", {"x": 0, "y": 250, "z": 200, "roll": 0, "pitch": 90, "yaw": 0})
                 cur_q = data.get("current_joints", [0, 0, 0, 0, 0, 0])
                 tcp_offset = data.get("tcp_offset", [0, 0, 0, 0, 0, 0])
+                sim_off = data.get("sim_home_offsets")
                 res = inverse_kinematics(
                     pose["x"], pose["y"], pose["z"],
                     pose["roll"], pose["pitch"], pose["yaw"],
-                    cur_q, tcp_offset
+                    cur_q, tcp_offset, sim_home_offsets=sim_off
                 )
                 await websocket.send_json({"type": "ik_result", "data": res})
 
@@ -816,10 +1159,14 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json({"type": "trajectory_result", "points": sim_points})
 
     except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
         if websocket in active_websockets:
             active_websockets.remove(websocket)
 
 # ----------------- Mount Static Frontend ----------------- #
-frontend_path = Path(__file__).resolve().parent.parent / "frontend"
+frontend_path = APP_DIR / "frontend"
 if frontend_path.exists():
     app.mount("/", StaticFiles(directory=str(frontend_path), html=True), name="frontend")

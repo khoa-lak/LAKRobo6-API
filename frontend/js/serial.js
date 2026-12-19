@@ -15,8 +15,10 @@ class SerialUI {
     this.btnClearTerm = document.getElementById('btn-clear-term');
 
     this.isConnected = false;
+    this.isStreaming = false;
     this.motorsEnabled = false;
     this.estopActive = false;
+    this.lastHwJoints = null;
     this._motorSettings = null;
     this.sensorPollTimer = null;
     this.silentPollPending = false;
@@ -242,6 +244,22 @@ class SerialUI {
       }
     }
 
+    // Parse hardware joint feedback: "POS: J1=... J2=... "
+    if (direction === 'RX' && typeof msg === 'string' && msg.includes('POS:')) {
+      const mNamed = [];
+      for (let i = 1; i <= 6; i++) {
+        const jm = msg.match(new RegExp(`J${i}\\s*[:=]\\s*(-?\\d+(?:\\.\\d+)?)`));
+        if (jm) mNamed.push(parseFloat(jm[1]));
+      }
+      if (mNamed.length === 6) {
+        this.lastHwJoints = mNamed;
+        const ro = document.getElementById('hw-joints-readout');
+        if (ro) {
+          ro.textContent = mNamed.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
+        }
+      }
+    }
+
     // Parse sensor status lines: "POS: ... | SENS: S1=0 S2=1 ..."
     if (direction === 'RX' && typeof msg === 'string' && msg.includes('SENS:')) {
       const states = [];
@@ -260,15 +278,63 @@ class SerialUI {
     line.className = 'term-line';
     const time = new Date().toTimeString().split(' ')[0];
 
-    let dirClass = direction.toLowerCase();
-    line.innerHTML = `
-      <span class="term-time">[${time}]</span>
-      <span class="term-dir ${dirClass}">[${direction}]</span>
-      <span class="term-msg">${msg}</span>
-    `;
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'term-time';
+    timeSpan.textContent = `[${time}]`;
+
+    const dirSpan = document.createElement('span');
+    dirSpan.className = `term-dir ${String(direction).toLowerCase()}`;
+    dirSpan.textContent = `[${direction}]`;
+
+    const msgSpan = document.createElement('span');
+    msgSpan.className = 'term-msg';
+    msgSpan.textContent = String(msg);
+
+    line.appendChild(timeSpan);
+    line.appendChild(document.createTextNode(' '));
+    line.appendChild(dirSpan);
+    line.appendChild(document.createTextNode(' '));
+    line.appendChild(msgSpan);
 
     this.terminal.appendChild(line);
+    // Keep terminal DOM bounded for long sessions
+    while (this.terminal.children.length > 500) {
+      this.terminal.removeChild(this.terminal.firstChild);
+    }
     this.terminal.scrollTop = this.terminal.scrollHeight;
+  }
+
+  handleUnexpectedDisconnect(port) {
+    this.isConnected = false;
+    this.isStreaming = false;
+    this.setEnableButtonState(false);
+    this.setEStopButtonState(false);
+    this.stopSensorPolling();
+    this.updateLimitLEDs([null, null, null, null, null, null]);
+    this.btnConnect.innerText = "Kết Nối";
+    this.btnConnect.classList.remove('btn-danger');
+    this.btnConnect.classList.add('btn-primary');
+    this.logMessage("ERR", `⚠️ Mất kết nối USB đột ngột (${port || 'COM'})!`);
+    if (window.trajectoryManager && window.trajectoryManager.isPlaying) {
+      window.trajectoryManager.isPlaying = false;
+    }
+  }
+
+  async sendGripper(state, pin = 1) {
+    if (!this.isConnected || this.estopActive) return false;
+    const cmd = (String(state).toUpperCase() === 'CLOSE') ? 'M3 S1000' : 'M5';
+    this.logMessage('TX', `${cmd} (Pin ${pin})`);
+    try {
+      await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+      return true;
+    } catch (e) {
+      this.logMessage('ERR', 'Lỗi điều khiển kẹp: ' + e.message);
+      return false;
+    }
   }
 
   updateLimitLEDs(states) {
@@ -295,6 +361,7 @@ class SerialUI {
 
   async pollSensorsOnce(silent = true) {
     if (!this.isConnected) return;
+    if (silent && (this.isStreaming || this.estopActive)) return;
     try {
       if (silent) this.silentPollPending = true;
       await fetch('/api/send', {

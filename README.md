@@ -56,4 +56,25 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Ứng dụng sẽ khởi chạy backend tại `http://127.0.0.1:8000` và mở cửa sổ Desktop qua PyWebView (tự động fallback mở trình duyệt mặc định nếu PyWebView không khả dụng).
+Ứng dụng sẽ khởi chạy backend tại `http://127.0.0.1:8000` (tự chọn cổng trống khác nếu cổng 8000 đang bận) và mở cửa sổ Desktop qua PyWebView (tự động fallback mở trình duyệt mặc định nếu PyWebView không khả dụng).
+
+## Đóng gói file `.exe` & bộ cài đặt cho khách hàng
+
+Yêu cầu trên máy build: Windows 10/11, Python >= 3.11, kết nối Internet (lần đầu để tải Three.js offline & thư viện). Tùy chọn: cài **Inno Setup 6** nếu muốn xuất bộ cài `LAKRobo6_Setup_v2.3.0.exe`.
+
+```powershell
+# Chạy một lệnh để tải Three.js offline, làm sạch dữ liệu mẫu, build .exe và bộ cài đặt
+powershell -ExecutionPolicy Bypass -File packaging\build_exe.ps1
+```
+
+Kết quả build:
+- Bản chạy trực tiếp (portable folder): `dist\LAKRobo6Studio\LAKRobo6Studio.exe`
+  *(Thêm file rỗng `portable.flag` cạnh `.exe` nếu muốn lưu `user_data/` ngay cạnh phần mềm thay vì `%APPDATA%\LAKRobo6\user_data`)*
+- Bộ cài đặt cho khách hàng (nếu có Inno Setup 6): `dist\LAKRobo6_Setup_v2.3.0.exe`
+
+Ghi chú khi bàn giao khách hàng:
+- Ở bản cài đặt `.exe`, dữ liệu khách hàng (model, STL, cài đặt động cơ, log) được lưu an toàn tại `%APPDATA%\LAKRobo6\user_data` (không bị lỗi quyền ghi dưới `C:\Program Files\` và không mất dữ liệu khi cập nhật phiên bản mới).
+- Dữ liệu mẫu mặc định trong `build\default_user_data\` tự động lọc bỏ quỹ đạo test & vật cản mẫu (truyền `-KeepTestData` nếu muốn giữ nguyên).
+- Nếu máy khách chưa có **Microsoft Edge WebView2 Runtime**, bộ cài sẽ cảnh báo và mở trang tải chính thức của Microsoft.
+- Để bật DevTools khi debug bản `.exe`, đặt biến môi trường `LAKROBO6_DEBUG=1`.
+- Nếu có file icon `packaging\app.ico`, PyInstaller sẽ tự gắn icon cho `.exe`.

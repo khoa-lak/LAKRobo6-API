@@ -9,6 +9,8 @@ class STLManager {
     this.loader = new THREE.STLLoader();
     this.workcellObjects = [];
     this.savedStlInfo = {};
+    this.safetyEnvGroup = null;
+    this.showSafetyEnv = false;
     this.activeModelId = "lakrobo6_default";
     this.activeModelName = "LAKRobo6 Mặc Định (Chuẩn)";
     this.pendingFiles = [null, null, null, null, null, null, null];
@@ -46,10 +48,6 @@ class STLManager {
     const btnOpenCad = document.getElementById('btn-open-cad-modal');
     if (btnOpenCad) {
       btnOpenCad.onclick = () => { modalCAD.style.display = 'flex'; };
-    }
-    const menuImportWorkcell = document.getElementById('menu-import-workcell');
-    if (menuImportWorkcell) {
-      menuImportWorkcell.onclick = () => { modalCAD.style.display = 'flex'; };
     }
     const btnCloseCad = document.getElementById('btn-close-cad-modal');
     if (btnCloseCad) {
@@ -109,6 +107,8 @@ class STLManager {
         this.savedStlInfo[String(linkIndex)] = { filename: upData.filename, url: upData.url };
         this.robot.linkOffsets[linkIndex].stl_file = upData.filename;
         this.pendingFiles[linkIndex] = null;
+      } else {
+        alert(`⚠️ Không thể lưu file STL "${file.name}" lên server: ${upData.error || 'Lỗi không xác định'}`);
       }
 
       await this.refreshModelListDropdown();
@@ -123,10 +123,27 @@ class STLManager {
   }
 
   async createNewRobotModel() {
-    const newName = prompt('Nhập tên cho Model Cánh Tay Robot mới:', 'Robot Cánh Tay Mới');
+    const newName = prompt('Nhập tên cho Model Cánh Tay Robot mới:', 'Robot 6-DOF Mới');
     if (!newName || !newName.trim()) return;
 
+    // Standard upright 6-DOF industrial arm dimensions for physical prototyping (mm & deg)
+    const freshDH = [
+      { joint: 1, name: "J1 (Đế xoay)",       a: 25.0,  alpha_deg: 90.0,  d: 120.0, offset_deg: 0.0,  min_deg: -170.0, max_deg: 170.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "z" },
+      { joint: 2, name: "J2 (Cánh tay trên)", a: 160.0, alpha_deg: 0.0,   d: 0.0,   offset_deg: 90.0, min_deg: -110.0, max_deg: 110.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "y" },
+      { joint: 3, name: "J3 (Khuỷu tay)",     a: 0.0,   alpha_deg: 90.0,  d: 0.0,   offset_deg: 0.0,  min_deg: -150.0, max_deg: 150.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "y" },
+      { joint: 4, name: "J4 (Cẳng tay)",      a: 0.0,   alpha_deg: -90.0, d: 180.0, offset_deg: 0.0,  min_deg: -180.0, max_deg: 180.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "z" },
+      { joint: 5, name: "J5 (Cổ tay)",        a: 0.0,   alpha_deg: 90.0,  d: 0.0,   offset_deg: 0.0,  min_deg: -120.0, max_deg: 120.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "y" },
+      { joint: 6, name: "J6 (Mặt bích)",      a: 0.0,   alpha_deg: 0.0,   d: 65.0,  offset_deg: 0.0,  min_deg: -360.0, max_deg: 360.0, jx: 0.0, jy: 0.0, jz: 0.0, rot_axis: "z" }
+    ];
+    const freshTCP = { x: 0, y: 0, z: 65, roll: 0, pitch: 0, yaw: 0 };
+    const zeroSimHome = [0, 0, 0, 0, 0, 0];
+
+    // Reset simHomeOffsets to ZERO for this new prototype so the arm stands straight & clean!
+    this.robot.setSimHomeOffsets(zeroSimHome);
+    this.robot.updateDHTable(freshDH);
+    this.robot.setTCPOffset(freshTCP);
     this.robot.resetToDefaultMeshes();
+    this.robot.setJointAngles([0, 0, 0, 0, 0, 0]);
     this.savedStlInfo = {};
     this.pendingFiles = [null, null, null, null, null, null, null];
 
@@ -138,8 +155,12 @@ class STLManager {
         model_name: newName.trim(),
         dh_table: this.robot.dhTable,
         link_offsets: this.robot.linkOffsets,
-        tcp_offset: this.robot.tcpOffset,
-        copy_stls_from_active: false
+        tcp_offset: freshTCP,
+        sim_home_offsets: zeroSimHome,
+        copy_stls_from_active: false,
+        workcell_objects: [],
+        waypoints: [],
+        saved_trajectories: []
       })
     });
     const data = await res.json();
@@ -147,7 +168,13 @@ class STLManager {
       await this.applyLoadedProfileToScene(data);
       await this.refreshModelListDropdown();
       if (this.app) {
-        this.app.updateHUDStatus(`Đã tạo Model mới: ${data.model_name}`, 'normal');
+        // Show joint axes immediately & switch to DH table so user can tune lengths/angles before CAD modeling
+        this.robot.setDHJointAxesVisible(true);
+        const chkDhAxes = document.getElementById('chk-show-dh-axes');
+        if (chkDhAxes) chkDhAxes.checked = true;
+        this.app.switchWorkspace('ws-dh');
+        this.app.updateHUDStatus(`Đã tạo Model mẫu "${data.model_name}" — chỉnh độ dài a/d & góc trong Bảng DH để mô phỏng kích thước trước khi vẽ STL`, 'normal');
+        this.app.toast?.(`Đã tạo "${data.model_name}" — hãy chỉnh kích thước trong Bảng DH`, 'success', 4000);
       }
     }
   }
@@ -220,9 +247,10 @@ class STLManager {
 
       const sel = document.getElementById('robot-model-select');
       if (sel && Array.isArray(data.models)) {
+        const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
         sel.innerHTML = data.models.map(m => `
-          <option value="${m.id}" ${m.id === this.activeModelId ? 'selected' : ''}>
-            ${m.name} (${m.stl_count} STL)
+          <option value="${esc(m.id)}" ${m.id === this.activeModelId ? 'selected' : ''}>
+            ${esc(m.name)} (${m.stl_count} STL)
           </option>
         `).join('');
         const activeObj = data.models.find(m => m.id === this.activeModelId);
@@ -259,21 +287,16 @@ class STLManager {
 
     this.robot.resetToDefaultMeshes();
 
+    if (profile.has_custom_sim_home && Array.isArray(profile.sim_home_offsets)) {
+      this.robot.setSimHomeOffsets(profile.sim_home_offsets);
+    } else if (Array.isArray(window.serialUI?.getMotorSettings?.()?.sim_home_offset)) {
+      this.robot.setSimHomeOffsets(window.serialUI.getMotorSettings().sim_home_offset);
+    }
     if (profile.dh_table && profile.dh_table.length === 6) {
       this.robot.updateDHTable(profile.dh_table);
     }
     if (profile.link_offsets && profile.link_offsets.length === 7) {
       this.robot.updateLinkOffsets(profile.link_offsets);
-    }
-
-    if (Array.isArray(profile.workcell_objects)) {
-      this.restoreWorkcellObjects(profile.workcell_objects);
-    } else {
-      this.restoreWorkcellObjects([]);
-    }
-
-    if (window.trajectoryManager) {
-      window.trajectoryManager.restoreWaypoints(profile.waypoints, this.activeModelId, profile.saved_trajectories);
     }
     if (profile.tcp_offset) {
       this.robot.setTCPOffset(profile.tcp_offset);
@@ -429,19 +452,134 @@ class STLManager {
     }
   }
 
-  async exportCurrentModelBundle() {
+  async getLibraryPaths() {
     try {
-      await this.saveFullRobotModel(this.activeModelName, false);
+      const res = await fetch('/api/paths');
+      if (res.ok) return await res.json();
+    } catch (_) {}
+    return null;
+  }
+
+  async openLibraryFolder() {
+    try {
+      if (window.pywebview?.api?.open_library_folder) {
+        const p = await window.pywebview.api.open_library_folder();
+        if (p) {
+          this.app?.toast?.(`Đã mở thư mục: ${p}`, 'info');
+          return;
+        }
+      }
+      const res = await fetch('/api/open_folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'models' })
+      });
+      const data = await res.json();
+      if (data.success) {
+        this.app?.toast?.(`Đã mở thư mục: ${data.path}`, 'info');
+      } else {
+        this.app?.toast?.(`Không thể mở thư mục: ${data.error || ''}`, 'error');
+      }
+    } catch (err) {
+      this.app?.toast?.('Lỗi mở thư mục thư viện: ' + err.message, 'error');
+    }
+  }
+
+  async promptOpenModelBundle() {
+    // In PyWebView (.exe), open native Windows dialog starting RIGHT inside user_data/robot_models/
+    if (window.pywebview?.api?.open_file_dialog) {
+      const paths = await this.getLibraryPaths();
+      const chosenPath = await window.pywebview.api.open_file_dialog(paths?.models_dir || '');
+      if (!chosenPath) return;
+      try {
+        const res = await fetch('/api/models/import_from_path', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: chosenPath })
+        });
+        const profile = await res.json();
+        if (!res.ok || !profile.success) {
+          throw new Error(profile.detail || profile.error || `HTTP ${res.status}`);
+        }
+        await this.applyLoadedProfileToScene(profile);
+        await this.refreshModelListDropdown();
+        this.app?.toast?.(`Đã nạp model "${profile.model_name}"`, 'success');
+      } catch (err) {
+        this.app?.toast?.('Lỗi mở file model: ' + err.message, 'error');
+      }
+      return;
+    }
+    document.getElementById('input-import-profile')?.click();
+  }
+
+  async exportCurrentModelBundle(suggestedFilename = null, skipPreSave = false) {
+    try {
+      if (!skipPreSave) {
+        await this.saveFullRobotModel(this.activeModelName, false);
+      }
+      const defaultName = suggestedFilename || `${this.activeModelId}.robot.json`;
+
+      // 1. Native Windows Save As dialog starting RIGHT inside user_data/robot_models/
+      if (window.pywebview?.api?.save_file_dialog) {
+        const paths = await this.getLibraryPaths();
+        const chosenPath = await window.pywebview.api.save_file_dialog(defaultName, paths?.models_dir || '');
+        if (!chosenPath) {
+          this.app?.toast?.('Đã hủy chọn nơi lưu file', 'info');
+          return false;
+        }
+        const saveRes = await fetch(`/api/models/${encodeURIComponent(this.activeModelId)}/export_to_path`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: chosenPath })
+        });
+        const saveData = await saveRes.json();
+        if (!saveData.success) {
+          throw new Error(saveData.error || 'Không thể ghi file vào đường dẫn đã chọn');
+        }
+        this.app?.updateHUDStatus(`💾 Đã lưu: ${saveData.path}`, 'normal');
+        this.app?.toast?.(`Đã lưu file tại: ${saveData.path}`, 'success', 4000);
+        return true;
+      }
+
+      // 2. Fetch bundle for Browser Save As / fallback download
       const res = await fetch(`/api/models/${encodeURIComponent(this.activeModelId)}/export_bundle`);
       if (!res.ok) throw new Error('Không thể xuất gói dữ liệu model');
       const bundle = await res.json();
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const jsonText = JSON.stringify(bundle, null, 2);
+
+      if (typeof window.showSaveFilePicker === 'function') {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: defaultName,
+            types: [{
+              description: 'LAKRobo6 Robot Model (.robot.json)',
+              accept: { 'application/json': ['.robot.json', '.json'] }
+            }]
+          });
+          const writable = await handle.createWritable();
+          await writable.write(jsonText);
+          await writable.close();
+          this.app?.toast?.(`Đã lưu file "${handle.name}"`, 'success', 3500);
+          return true;
+        } catch (pickerErr) {
+          if (pickerErr && pickerErr.name === 'AbortError') return false;
+          // fall through to anchor download if picker not permitted
+        }
+      }
+
+      // 3. Fallback anchor download
+      const blob = new Blob([jsonText], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `${this.activeModelId}.robot.json`;
+      a.href = url;
+      a.download = defaultName;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.app?.toast?.(`Đã xuất file "${defaultName}"`, 'success');
+      return true;
     } catch (err) {
-      alert('Lỗi xuất file cánh tay: ' + err.message);
+      this.app?.toast?.('Lỗi lưu file: ' + err.message, 'error');
+      return false;
     }
   }
 
@@ -487,17 +625,155 @@ class STLManager {
 
   getWorkcellPayload() {
     const d = (rad) => Math.round(THREE.MathUtils.radToDeg(rad) * 100) / 100;
-    const r1 = (v) => Math.round(v * 100) / 100;
+    const r2 = (v) => Math.round(v * 100) / 100;
     return this.workcellObjects
-      .filter(o => o.mesh && o.stl_b64)
+      .filter(o => o.mesh && (o.stl_b64 || o.kind === 'box' || o.kind === 'cylinder'))
       .map(o => ({
         name: o.name,
-        stl_b64: o.stl_b64,
+        kind: o.kind || 'stl',
+        dims: o.dims || null,
+        stl_b64: o.stl_b64 || null,
         auto_center: !!o.auto_center,
-        pos: [r1(o.mesh.position.x), r1(-o.mesh.position.z), r1(o.mesh.position.y)],
+        pos: [r2(o.mesh.position.x), r2(-o.mesh.position.z), r2(o.mesh.position.y)],
         rot_deg: [d(o.mesh.rotation.x), d(-o.mesh.rotation.z), d(o.mesh.rotation.y)],
-        scale: r1(o.mesh.scale.x || 1.0)
+        scale: r2(o.mesh.scale.x || 1.0),
+        // Per-axis scale in Robotics Z-up order: [Sx, Sy, Sz] = [three.x, three.z, three.y]
+        scale_xyz: [r2(o.mesh.scale.x || 1.0), r2(o.mesh.scale.z || 1.0), r2(o.mesh.scale.y || 1.0)]
       }));
+  }
+
+  async saveWorkcellToServer() {
+    try {
+      await fetch('/api/dh_config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dh_table: this.robot.dhTable,
+          link_offsets: this.robot.linkOffsets,
+          tcp_offset: this.robot.tcpOffset,
+          workcell_objects: this.getWorkcellPayload(),
+          save_to_disk: true
+        })
+      });
+    } catch (err) {
+      console.warn('Failed to persist workcell objects:', err);
+    }
+  }
+
+  addPrimitiveBox() {
+    const idx = this.workcellObjects.length + 1;
+    const name = `Hop_Can_${idx}`;
+    const w = 70, d = 70, h = 180;
+    // Three.js BoxGeometry(X=w, Y=h_up, Z=d)
+    const geometry = new THREE.BoxGeometry(w, h, d);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      roughness: 0.45,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.85
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(190, h / 2, -100);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.name = `PRIM_${name}`;
+    mesh.userData = { workcellIndex: this.workcellObjects.length };
+    this.scene.add(mesh);
+    this.workcellObjects.push({ name, kind: 'box', dims: { w, d, h }, mesh, stl_b64: null, auto_center: true });
+    this.updateWorkcellUI();
+    this.refreshSafetyEnvelope();
+    this.saveWorkcellToServer();
+    if (this.app) {
+      this.app.updatePickableObjects();
+      this.app.selectWorkcellObject(this.workcellObjects.length - 1);
+      this.app.toast?.(`Đã thêm ${name} (kéo Gizmo để đặt vị trí)`, 'success');
+    }
+  }
+
+  addPrimitiveCylinder() {
+    const idx = this.workcellObjects.length + 1;
+    const name = `Tru_Can_${idx}`;
+    const radius = 38, h = 210;
+    const geometry = new THREE.CylinderGeometry(radius, radius, h, 28);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      roughness: 0.4,
+      metalness: 0.2,
+      transparent: true,
+      opacity: 0.85
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(180, h / 2, -110);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.name = `PRIM_${name}`;
+    mesh.userData = { workcellIndex: this.workcellObjects.length };
+    this.scene.add(mesh);
+    this.workcellObjects.push({ name, kind: 'cylinder', dims: { radius, h }, mesh, stl_b64: null, auto_center: true });
+    this.updateWorkcellUI();
+    this.refreshSafetyEnvelope();
+    this.saveWorkcellToServer();
+    if (this.app) {
+      this.app.updatePickableObjects();
+      this.app.selectWorkcellObject(this.workcellObjects.length - 1);
+      this.app.toast?.(`Đã thêm ${name} (kéo Gizmo để đặt vị trí)`, 'success');
+    }
+  }
+
+  setSafetyEnvelopeVisible(visible) {
+    this.showSafetyEnv = !!visible;
+    this.refreshSafetyEnvelope();
+  }
+
+  refreshSafetyEnvelope() {
+    if (this.safetyEnvGroup) {
+      this.scene.remove(this.safetyEnvGroup);
+      this.safetyEnvGroup.traverse((c) => {
+        if (c.geometry) c.geometry.dispose();
+        if (c.material) c.material.dispose();
+      });
+      this.safetyEnvGroup = null;
+    }
+    if (!this.showSafetyEnv || this.workcellObjects.length === 0) return;
+
+    const margin = window.trajectoryManager?.getAvoidanceSettings?.().safety_margin_mm ?? 15;
+    const group = new THREE.Group();
+    group.name = 'SafetyEnvelopeOverlay';
+    const envMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.35,
+      depthWrite: false
+    });
+
+    const obsList = this.getWorkcellObstaclesAABB();
+    obsList.forEach((obs) => {
+      if (obs.type === 'cylinder') {
+        const r = (obs.radius || 30) + margin;
+        const h = (obs.z_max - obs.z_min) + margin * 2;
+        const geo = new THREE.CylinderGeometry(r, r, Math.max(10, h), 20);
+        const m = new THREE.Mesh(geo, envMat);
+        m.position.set(obs.center[0], (obs.z_min + obs.z_max) / 2, -obs.center[1]);
+        group.add(m);
+      } else {
+        const sx = (obs.max[0] - obs.min[0]) + margin * 2;
+        const sy = (obs.max[1] - obs.min[1]) + margin * 2;
+        const sz = (obs.max[2] - obs.min[2]) + margin * 2;
+        const geo = new THREE.BoxGeometry(Math.max(5, sx), Math.max(5, sz), Math.max(5, sy));
+        const m = new THREE.Mesh(geo, envMat);
+        m.position.set(
+          (obs.min[0] + obs.max[0]) / 2,
+          (obs.min[2] + obs.max[2]) / 2,
+          -(obs.min[1] + obs.max[1]) / 2
+        );
+        group.add(m);
+      }
+    });
+
+    this.scene.add(group);
+    this.safetyEnvGroup = group;
   }
 
   restoreWorkcellObjects(items) {
@@ -509,7 +785,52 @@ class STLManager {
     if (Array.isArray(items)) {
       const r = (deg) => THREE.MathUtils.degToRad(deg || 0);
       items.forEach((item) => {
-        if (!item || !item.stl_b64) return;
+        if (!item) return;
+        const kind = item.kind || 'stl';
+        const pos = item.pos || [0, 0, 0];
+        const rot = item.rot_deg || [0, 0, 0];
+        const sc = item.scale || 1.0;
+        const sxyz = (Array.isArray(item.scale_xyz) && item.scale_xyz.length >= 3)
+          ? [Math.max(0.05, parseFloat(item.scale_xyz[0]) || 1), Math.max(0.05, parseFloat(item.scale_xyz[1]) || 1), Math.max(0.05, parseFloat(item.scale_xyz[2]) || 1)]
+          : [sc, sc, sc];
+
+        if (kind === 'box' && item.dims) {
+          const { w = 70, d = 70, h = 180 } = item.dims;
+          const mesh = new THREE.Mesh(
+            new THREE.BoxGeometry(w, h, d),
+            new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.15, transparent: true, opacity: 0.85 })
+          );
+          mesh.position.set(pos[0] || 0, pos[2] || 0, -(pos[1] || 0));
+          mesh.rotation.set(r(rot[0]), r(rot[2]), r(-(rot[1] || 0)));
+          mesh.scale.set(sxyz[0], sxyz[2], sxyz[1]);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          mesh.name = `PRIM_${item.name || 'box'}`;
+          mesh.userData = { workcellIndex: this.workcellObjects.length };
+          this.scene.add(mesh);
+          this.workcellObjects.push({ name: item.name || 'Hop_Can', kind: 'box', dims: item.dims, mesh, stl_b64: null, auto_center: true });
+          return;
+        }
+
+        if (kind === 'cylinder' && item.dims) {
+          const { radius = 38, h = 210 } = item.dims;
+          const mesh = new THREE.Mesh(
+            new THREE.CylinderGeometry(radius, radius, h, 28),
+            new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.4, metalness: 0.2, transparent: true, opacity: 0.85 })
+          );
+          mesh.position.set(pos[0] || 0, pos[2] || 0, -(pos[1] || 0));
+          mesh.rotation.set(r(rot[0]), r(rot[2]), r(-(rot[1] || 0)));
+          mesh.scale.set(sxyz[0], sxyz[2], sxyz[1]);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          mesh.name = `PRIM_${item.name || 'cyl'}`;
+          mesh.userData = { workcellIndex: this.workcellObjects.length };
+          this.scene.add(mesh);
+          this.workcellObjects.push({ name: item.name || 'Tru_Can', kind: 'cylinder', dims: item.dims, mesh, stl_b64: null, auto_center: true });
+          return;
+        }
+
+        if (!item.stl_b64) return;
         try {
           const buf = this._base64ToArrayBuffer(item.stl_b64);
           const geometry = this.loader.parse(buf);
@@ -523,12 +844,9 @@ class STLManager {
             metalness: 0.2
           });
           const mesh = new THREE.Mesh(geometry, material);
-          const pos = item.pos || [0, 0, 0];
-          const rot = item.rot_deg || [0, 0, 0];
-          const sc = item.scale || 1.0;
           mesh.position.set(pos[0] || 0, pos[2] || 0, -(pos[1] || 0));
           mesh.rotation.set(r(rot[0]), r(rot[2]), r(-(rot[1] || 0)));
-          mesh.scale.set(sc, sc, sc);
+          mesh.scale.set(sxyz[0], sxyz[2], sxyz[1]);
           mesh.castShadow = true;
           mesh.receiveShadow = true;
           mesh.name = `CAD_${item.name || 'object.stl'}`;
@@ -538,6 +856,7 @@ class STLManager {
           this.scene.add(mesh);
           this.workcellObjects.push({
             name: item.name || `object_${idx + 1}.stl`,
+            kind: 'stl',
             mesh: mesh,
             stl_b64: item.stl_b64,
             auto_center: !!item.auto_center
@@ -549,6 +868,7 @@ class STLManager {
     }
 
     this.updateWorkcellUI();
+    this.refreshSafetyEnvelope();
     if (this.app) this.app.updatePickableObjects();
   }
 
@@ -599,10 +919,15 @@ class STLManager {
         mesh.userData = { workcellIndex: idx };
 
         this.scene.add(mesh);
-        this.workcellObjects.push({ name: file.name, mesh: mesh, stl_b64: stlB64, auto_center: autoCenter });
+        this.workcellObjects.push({ name: file.name, kind: 'stl', mesh: mesh, stl_b64: stlB64, auto_center: autoCenter });
 
         this.updateWorkcellUI();
-        if (this.app) this.app.updatePickableObjects();
+        this.refreshSafetyEnvelope();
+        this.saveWorkcellToServer();
+        if (this.app) {
+          this.app.updatePickableObjects();
+          this.app.toast?.(`Đã nạp vật cản STL "${file.name}"`, 'success');
+        }
       } catch (err) {
         alert("Lỗi đọc file STL: " + err.message);
       }
@@ -618,15 +943,24 @@ class STLManager {
       return;
     }
 
-    list.innerHTML = this.workcellObjects.map((obj, idx) => `
-      <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--border);">
-        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px;">🔹 ${obj.name}</span>
-        <div style="display: flex; gap: 4px;">
-          <button class="btn" style="padding: 1px 5px; font-size: 10px;" onclick="window.app.selectWorkcellObject(${idx})">🕹 Chỉnh 3D</button>
-          <button class="btn btn-danger" style="padding: 1px 5px; font-size: 10px;" onclick="window.stlManager.removeWorkcellObject(${idx})">Xóa</button>
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    list.innerHTML = this.workcellObjects.map((obj, idx) => {
+      const tag = obj.kind === 'cylinder' ? '<span class="obstacle-badge prim">TRỤ</span>'
+                : obj.kind === 'box' ? '<span class="obstacle-badge prim">HỘP</span>'
+                : '<span class="obstacle-badge">STL</span>';
+      return `
+        <div class="obstacle-row">
+          <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+            ${tag}
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px;color:var(--text-main);">${esc(obj.name)}</span>
+          </div>
+          <div style="display:flex;gap:3px;flex-shrink:0;">
+            <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="window.app.selectWorkcellObject(${idx})">Chỉnh</button>
+            <button class="btn btn-danger" style="padding:2px 6px;font-size:10px;" onclick="window.stlManager.removeWorkcellObject(${idx})">✕</button>
+          </div>
         </div>
-      </div>
-    `).join('');
+      `;
+    }).join('');
   }
 
   removeWorkcellObject(index) {
@@ -635,6 +969,8 @@ class STLManager {
       this.workcellObjects.splice(index, 1);
       this.workcellObjects.forEach((o, i) => { o.mesh.userData.workcellIndex = i; });
       this.updateWorkcellUI();
+      this.refreshSafetyEnvelope();
+      this.saveWorkcellToServer();
       if (this.app) {
         this.app.updatePickableObjects();
         this.app.deselectPart();
@@ -643,16 +979,56 @@ class STLManager {
   }
 
   /**
-   * Scans ALL Workcell objects and extracts fine world-space obstacle boxes (35mm cells from actual mesh triangles)
-   * in Robotics Z-up (mm) so multi-part, tilted, or multiple separate obstacles are all accurately avoided.
+   * Scans ALL Workcell objects (primitive Boxes, Cylinders, and STL voxel sub-boxes)
+   * in Robotics Z-up (mm).
    */
   getWorkcellObstaclesAABB() {
     const obstacles = [];
-    const cellSize = 35.0;
 
     this.workcellObjects.forEach((obj) => {
       if (!obj.mesh) return;
       obj.mesh.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(obj.mesh);
+      const bMin = [
+        Math.round(box.min.x * 10) / 10,
+        Math.round(-box.max.z * 10) / 10,
+        Math.round(box.min.y * 10) / 10
+      ];
+      const bMax = [
+        Math.round(box.max.x * 10) / 10,
+        Math.round(-box.min.z * 10) / 10,
+        Math.round(box.max.y * 10) / 10
+      ];
+
+      if (obj.kind === 'cylinder' && obj.dims) {
+        const scR = Math.max(obj.mesh.scale.x || 1.0, obj.mesh.scale.z || 1.0);
+        obstacles.push({
+          name: obj.name,
+          type: 'cylinder',
+          center: [
+            Math.round(obj.mesh.position.x * 10) / 10,
+            Math.round(-obj.mesh.position.z * 10) / 10,
+            bMin[2]
+          ],
+          radius: Math.round(obj.dims.radius * scR * 10) / 10,
+          z_min: bMin[2],
+          z_max: bMax[2],
+          min: bMin,
+          max: bMax
+        });
+        return;
+      }
+
+      if (obj.kind === 'box') {
+        obstacles.push({
+          name: obj.name,
+          type: 'box',
+          min: bMin,
+          max: bMax
+        });
+        return;
+      }
+
       const matWorld = obj.mesh.matrixWorld;
       const geom = obj.mesh.geometry;
 
@@ -666,7 +1042,6 @@ class STLManager {
           const cellMap = new Map();
           for (let idx = 0; idx < totalVerts; idx += stride) {
             v.fromBufferAttribute(posAttr, idx).applyMatrix4(matWorld);
-            // Convert Three.js (X, Y_up, Z) -> Robotics (X, -Z, Y_up)
             const rx = v.x;
             const ry = -v.z;
             const rz = v.y;
@@ -688,35 +1063,19 @@ class STLManager {
         if (subBoxes.length > 250) {
           subBoxes = buildCells(65.0);
         }
-        const box = new THREE.Box3().setFromObject(obj.mesh);
         obstacles.push({
           name: obj.name,
-          min: [
-            Math.round(box.min.x * 10) / 10,
-            Math.round(-box.max.z * 10) / 10,
-            Math.round(box.min.y * 10) / 10
-          ],
-          max: [
-            Math.round(box.max.x * 10) / 10,
-            Math.round(-box.min.z * 10) / 10,
-            Math.round(box.max.y * 10) / 10
-          ],
+          type: 'stl',
+          min: bMin,
+          max: bMax,
           sub_boxes: subBoxes
         });
       } else {
-        const box = new THREE.Box3().setFromObject(obj.mesh);
         obstacles.push({
           name: obj.name,
-          min: [
-            Math.round(box.min.x * 10) / 10,
-            Math.round(-box.max.z * 10) / 10,
-            Math.round(box.min.y * 10) / 10
-          ],
-          max: [
-            Math.round(box.max.x * 10) / 10,
-            Math.round(-box.min.z * 10) / 10,
-            Math.round(box.max.y * 10) / 10
-          ]
+          type: 'box',
+          min: bMin,
+          max: bMax
         });
       }
     });

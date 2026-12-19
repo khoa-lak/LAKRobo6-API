@@ -20,4 +20,6 @@ desktop.ini
 # Logs & temp files
 *.log
 *.tmp
+*.exe
+frontend/vendor/
 user_data/robot_models/_test_*/

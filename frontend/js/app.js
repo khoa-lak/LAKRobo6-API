@@ -34,7 +34,11 @@ class AppController {
     // 3D Raycaster Click Callback
     this.viewport.onPartSelected3D = (selection) => this.handle3DSelection(selection);
     this.viewport.onGizmoDragging = (isDragging) => {
-      if (isDragging) this.pushUndoState();
+      if (isDragging) {
+        this.pushUndoState();
+      } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
+        this.stlManager.saveWorkcellToServer?.();
+      }
     };
     this.viewport.onGizmoChange = (object) => this.onGizmoManipulated(object);
     this.updatePickableObjects();
@@ -50,6 +54,8 @@ class AppController {
     this.setupDHEditorControls();
     this.setupTCPControls();
     this.setupViewportTools();
+    this.setupObstacleQuickButtons();
+    this.setupLiveHardwareToggle();
 
     this.renderPartTreeList();
     this.renderDHEditorTable();
@@ -150,6 +156,28 @@ class AppController {
 
   /* --------- 2. Standard Desktop Menu Bar & Quick Toolbar --------- */
   setupTopMenuAndToolbar() {
+    // Proper click-to-toggle dropdown menu (click again / click outside / Escape / click item closes it)
+    const dropdowns = Array.from(document.querySelectorAll('.menu-dropdown'));
+    const closeAllMenus = () => dropdowns.forEach(dd => dd.classList.remove('open'));
+    dropdowns.forEach(dd => {
+      const trigger = dd.querySelector('.menu-trigger');
+      if (trigger) {
+        trigger.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const wasOpen = dd.classList.contains('open');
+          closeAllMenus();
+          if (!wasOpen) dd.classList.add('open');
+        });
+      }
+      dd.querySelectorAll('.menu-list button').forEach(btn => {
+        btn.addEventListener('click', () => closeAllMenus());
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.menu-dropdown')) closeAllMenus();
+    });
+    this._closeAllMenus = closeAllMenus;
+
     const inpProfile = document.getElementById('input-import-profile');
     if (inpProfile) {
       inpProfile.onchange = async (e) => {
@@ -160,34 +188,34 @@ class AppController {
       };
     }
 
-    const triggerOpenFile = () => inpProfile?.click();
+    const triggerOpenFile = () => this.stlManager.promptOpenModelBundle();
     const triggerSaveCurrent = async () => {
       const nameVal = document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName;
       const ok = await this.stlManager.saveFullRobotModel(nameVal, false);
       if (ok) {
         this.updateHUDStatus(`💾 Đã lưu thành công Model "${this.stlManager.activeModelName}"`, 'normal');
+        this.toast?.(`Đã lưu Model "${this.stlManager.activeModelName}"`, 'success');
       }
     };
     const triggerSaveAs = async () => {
       const defaultName = (document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName) + ' (Bản sao)';
-      const newName = prompt('Nhập tên cho Model Cánh Tay mới:', defaultName);
+      const newName = prompt('Nhập tên cho Model Cánh Tay mới (sau đó chọn thư mục để lưu file .robot.json):', defaultName);
       if (!newName || !newName.trim()) return;
-      const ok = await this.stlManager.saveFullRobotModel(newName.trim(), true);
+      const cleanName = newName.trim();
+      const ok = await this.stlManager.saveFullRobotModel(cleanName, true);
       if (ok) {
-        alert(`✅ Đã lưu thành công Model Cánh Tay mới: "${newName.trim()}"!`);
+        const slug = this.stlManager.activeModelId || 'robot_model';
+        await this.stlManager.exportCurrentModelBundle(`${slug}.robot.json`, true);
       }
     };
 
-    // Menu items
+    // Streamlined File menu items
     document.getElementById('menu-new-model').onclick = () => this.stlManager.createNewRobotModel();
     document.getElementById('menu-open-bundle').onclick = triggerOpenFile;
     document.getElementById('menu-save-model').onclick = triggerSaveCurrent;
     document.getElementById('menu-save-as-model').onclick = triggerSaveAs;
-    document.getElementById('menu-export-bundle').onclick = () => this.stlManager.exportCurrentModelBundle();
-    document.getElementById('menu-import-part-stl').onclick = () => {
-      const targetIdx = (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) ? this.selectedPartIndex : 0;
-      this.stlManager.promptImportSTLForPart(targetIdx);
-    };
+    const btnOpenLib = document.getElementById('menu-open-library-folder');
+    if (btnOpenLib) btnOpenLib.onclick = () => this.stlManager.openLibraryFolder();
     document.getElementById('menu-export-gcode').onclick = () => {
       document.getElementById('btn-export-gcode')?.click();
     };
@@ -202,11 +230,6 @@ class AppController {
       await this.stlManager.deleteOrResetModel(this.stlManager.activeModelId);
     };
 
-    const menuClear3D = document.getElementById('menu-clear-all-3d');
-    if (menuClear3D) menuClear3D.onclick = triggerClearAll3D;
-    const menuRestoreDef = document.getElementById('menu-restore-default-blocks');
-    if (menuRestoreDef) menuRestoreDef.onclick = triggerRestoreDefaults;
-
     const btnHeaderDelModel = document.getElementById('btn-header-delete-model');
     if (btnHeaderDelModel) btnHeaderDelModel.onclick = triggerDeleteActiveModel;
 
@@ -215,18 +238,14 @@ class AppController {
     const btnRestoreDefParts = document.getElementById('btn-restore-default-parts');
     if (btnRestoreDefParts) btnRestoreDefParts.onclick = triggerRestoreDefaults;
 
-    // Quick toolbar buttons
-    document.getElementById('btn-quick-open').onclick = triggerOpenFile;
-    document.getElementById('btn-quick-save').onclick = triggerSaveCurrent;
-    document.getElementById('btn-quick-save-as').onclick = triggerSaveAs;
     const btnQuickUndo = document.getElementById('btn-quick-undo');
     if (btnQuickUndo) btnQuickUndo.onclick = () => this.undo();
 
     // Assembly sidebar buttons
-    document.getElementById('btn-assembly-save').onclick = triggerSaveCurrent;
-    document.getElementById('btn-assembly-save-as').onclick = triggerSaveAs;
-    document.getElementById('btn-assembly-export').onclick = () => this.stlManager.exportCurrentModelBundle();
-    document.getElementById('btn-assembly-delete').onclick = triggerDeleteActiveModel;
+    const btnAsmSave = document.getElementById('btn-assembly-save');
+    if (btnAsmSave) btnAsmSave.onclick = triggerSaveCurrent;
+    const btnAsmDel = document.getElementById('btn-assembly-delete');
+    if (btnAsmDel) btnAsmDel.onclick = triggerDeleteActiveModel;
 
     // Keyboard shortcuts: Ctrl+S (Save), Ctrl+Z (Undo), Ctrl+Y (Redo), Escape (Deselect), Delete
     window.addEventListener('keydown', async (e) => {
@@ -241,6 +260,7 @@ class AppController {
         e.preventDefault();
         this.redo();
       } else if (e.key === 'Escape') {
+        this._closeAllMenus?.();
         this.deselectPart();
       } else if (e.key === 'Delete' && document.activeElement?.tagName !== 'INPUT') {
         if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
@@ -431,6 +451,7 @@ class AppController {
 
     const deg = (r) => Math.round(THREE.MathUtils.radToDeg(r) * 10) / 10;
     const rnd = (v) => Math.round(v * 10) / 10;
+    const r2 = (v) => Math.round(v * 100) / 100;
 
     document.getElementById('insp-pos-x').value = rnd(obj.mesh.position.x);
     document.getElementById('insp-pos-y').value = rnd(-obj.mesh.position.z);
@@ -438,8 +459,20 @@ class AppController {
     document.getElementById('insp-rot-x').value = deg(obj.mesh.rotation.x);
     document.getElementById('insp-rot-y').value = deg(-obj.mesh.rotation.z);
     document.getElementById('insp-rot-z').value = deg(obj.mesh.rotation.y);
-    document.getElementById('insp-scale').value = rnd(obj.mesh.scale.x);
+    document.getElementById('insp-scale').value = r2(obj.mesh.scale.x);
+    const sxEl = document.getElementById('insp-scale-x');
+    const syEl = document.getElementById('insp-scale-y');
+    const szEl = document.getElementById('insp-scale-z');
+    if (sxEl) sxEl.value = r2(obj.mesh.scale.x);
+    if (syEl) syEl.value = r2(obj.mesh.scale.z);
+    if (szEl) szEl.value = r2(obj.mesh.scale.y);
 
+    const defSizeSec = document.getElementById('insp-default-size-section');
+    if (defSizeSec) defSizeSec.style.display = 'none';
+    const wcScaleRow = document.getElementById('insp-workcell-scale-row');
+    if (wcScaleRow) wcScaleRow.style.display = 'block';
+    const cadOptRow = document.getElementById('insp-cad-options-row');
+    if (cadOptRow) cadOptRow.style.display = 'none';
     const pivotSec = document.getElementById('insp-pivot-section');
     if (pivotSec) pivotSec.style.display = 'none';
     const rotAxisRow = document.getElementById('insp-rot-axis-row');
@@ -500,6 +533,26 @@ class AppController {
     document.getElementById('insp-rot-z').value = truePose.rz;
     document.getElementById('insp-scale').value = truePose.scale;
 
+    const wcScaleRow = document.getElementById('insp-workcell-scale-row');
+    if (wcScaleRow) wcScaleRow.style.display = 'none';
+    const cadOptRow = document.getElementById('insp-cad-options-row');
+    if (cadOptRow) cadOptRow.style.display = 'flex';
+    const defSizeSec = document.getElementById('insp-default-size-section');
+    if (defSizeSec) {
+      const showDefaultSize = !off.stl_file && !off.deleted;
+      defSizeSec.style.display = showDefaultSize ? 'block' : 'none';
+      if (showDefaultSize) {
+        const spec = this.robot.getDefaultBlockSpec(linkIndex);
+        const shapeEl = document.getElementById('insp-block-shape');
+        const wEl = document.getElementById('insp-block-w');
+        const dEl = document.getElementById('insp-block-d');
+        const hEl = document.getElementById('insp-block-h');
+        if (shapeEl) shapeEl.value = spec.raw_shape || 'auto';
+        if (wEl) wEl.value = off.block_size?.w || 0;
+        if (dEl) dEl.value = off.block_size?.d || 0;
+        if (hEl) hEl.value = off.block_size?.h || 0;
+      }
+    }
     const pivotSec = document.getElementById('insp-pivot-section');
     if (pivotSec) pivotSec.style.display = 'block';
     document.getElementById('insp-pivot-x').value = truePose.pivot_dx ?? 0;
@@ -576,15 +629,21 @@ class AppController {
         const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
         if (obj && obj.mesh) {
           const r = (d) => THREE.MathUtils.degToRad(d);
+          const sx = Math.max(0.05, parseFloat(document.getElementById('insp-scale-x')?.value) || sc);
+          const sy = Math.max(0.05, parseFloat(document.getElementById('insp-scale-y')?.value) || sc);
+          const sz = Math.max(0.05, parseFloat(document.getElementById('insp-scale-z')?.value) || sc);
           obj.mesh.position.set(px, pz, -py);
           obj.mesh.rotation.set(r(rx), r(rz), r(-ry));
-          obj.mesh.scale.set(sc, sc, sc);
+          // Robotics [Sx, Sy, Sz] -> Three.js [X, Y_up, Z] = [sx, sz, sy]
+          obj.mesh.scale.set(sx, sz, sy);
+          this.stlManager.refreshSafetyEnvelope?.();
         }
       }
     };
 
     [
-      'insp-pos-x', 'insp-pos-y', 'insp-pos-z', 'insp-rot-x', 'insp-rot-y', 'insp-rot-z', 'insp-scale',
+      'insp-pos-x', 'insp-pos-y', 'insp-pos-z', 'insp-rot-x', 'insp-rot-y', 'insp-rot-z',
+      'insp-scale', 'insp-scale-x', 'insp-scale-y', 'insp-scale-z',
       'insp-pivot-x', 'insp-pivot-y', 'insp-pivot-z', 'insp-pivot-rx', 'insp-pivot-ry', 'insp-pivot-rz'
     ].forEach(id => {
       const el = document.getElementById(id);
@@ -593,6 +652,33 @@ class AppController {
         el.addEventListener('input', applyInspectorInputsLive);
       }
     });
+
+    const applyBlockSizeLive = () => {
+      if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) return;
+      const idx = this.selectedPartIndex;
+      if (this.robot.hasCustomSTL[idx]) return;
+      const shape = document.getElementById('insp-block-shape')?.value || 'auto';
+      const w = parseFloat(document.getElementById('insp-block-w')?.value) || 0;
+      const d = parseFloat(document.getElementById('insp-block-d')?.value) || 0;
+      const h = parseFloat(document.getElementById('insp-block-h')?.value) || 0;
+      this.robot.setDefaultBlockSize(idx, { shape, w, d, h });
+    };
+    ['insp-block-shape', 'insp-block-w', 'insp-block-d', 'insp-block-h'].forEach(id => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('focus', () => this.pushUndoState());
+      el.addEventListener(id === 'insp-block-shape' ? 'change' : 'input', applyBlockSizeLive);
+    });
+    const btnResetBlockSz = document.getElementById('btn-insp-reset-block-size');
+    if (btnResetBlockSz) {
+      btnResetBlockSz.onclick = () => {
+        if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) return;
+        this.pushUndoState();
+        this.robot.setDefaultBlockSize(this.selectedPartIndex, { shape: 'auto', w: null, d: null, h: null });
+        this.populateInspectorForPart(this.selectedPartIndex);
+        this.toast?.('Đã đưa kích thước khối về tự động theo DH', 'info');
+      };
+    }
 
     const alignSelect = document.getElementById('insp-align-mode');
     if (alignSelect) {
@@ -663,21 +749,29 @@ class AppController {
 
   async saveOffsetsToServer(showNotice = true) {
     try {
-      await fetch('/api/dh_config', {
+      const workcellPayload = this.stlManager ? this.stlManager.getWorkcellPayload() : [];
+      const res = await fetch('/api/dh_config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           dh_table: this.robot.dhTable,
           link_offsets: this.robot.linkOffsets,
           tcp_offset: this.robot.tcpOffset,
+          workcell_objects: workcellPayload,
           save_to_disk: true
         })
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       if (showNotice) {
-        this.updateHUDStatus('💾 Đã lưu vị trí & góc quay của Part vào Model hiện tại', 'normal');
+        const msg = this.selectedTargetType === 'workcell'
+          ? '💾 Đã lưu vị trí, góc xoay & Scale của vật cản vào Model!'
+          : '💾 Đã lưu vị trí & góc quay của Part vào Model hiện tại';
+        this.updateHUDStatus(msg, 'normal');
+        this.toast?.(msg, 'success');
       }
     } catch (err) {
       console.error('Failed to save offsets:', err);
+      this.toast?.('Lỗi lưu vào server: ' + err.message, 'error');
     }
   }
 
@@ -701,6 +795,8 @@ class AppController {
           this.handleFKResult(msg.data);
         } else if (msg.type === 'serial_rx') {
           this.serialUI.logMessage('RX', msg.data);
+        } else if (msg.type === 'serial_disconnected') {
+          this.serialUI.handleUnexpectedDisconnect(msg.port);
         }
       } catch (err) {
         console.error("WS parse error:", err);
@@ -854,6 +950,27 @@ class AppController {
         });
       });
     });
+    this.updateDHReachSummary();
+  }
+
+  updateDHReachSummary() {
+    const el = document.getElementById('dh-reach-text');
+    if (!el) return;
+    const t = this.robot.dhTable || [];
+    const num = (v) => Math.abs(parseFloat(v) || 0);
+    const d1 = num(t[0]?.d);
+    const a1 = num(t[0]?.a);
+    const a2 = num(t[1]?.a);
+    const d4 = num(t[3]?.d);
+    const d6 = num(t[5]?.d);
+    const tcpLen = Math.hypot(
+      parseFloat(this.robot.tcpOffset?.x) || 0,
+      parseFloat(this.robot.tcpOffset?.y) || 0,
+      parseFloat(this.robot.tcpOffset?.z) || 0
+    );
+    const reach = Math.round(a1 + a2 + d4 + d6 + tcpLen);
+    const maxH = Math.round(d1 + a2 + d4 + d6 + tcpLen);
+    el.textContent = `Reach ≈ ${reach}mm · Cao max ≈ ${maxH}mm`;
   }
 
   collectDHFromTableUI() {
@@ -876,6 +993,7 @@ class AppController {
   async applyDHFromTableUI(saveToDisk = true) {
     const newDh = this.collectDHFromTableUI();
     this.robot.updateDHTable(newDh);
+    this.updateDHReachSummary();
     this.setupFKSliders();
     this.syncFromJoints(this.robot.joints);
 
@@ -1052,10 +1170,16 @@ class AppController {
     } catch (_) { }
 
     document.getElementById('btn-home-robot').onclick = () => {
-      this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
       const chkSyncHw = document.getElementById('chk-sync-hw-jog');
       if (window.serialUI && window.serialUI.isConnected && chkSyncHw && chkSyncHw.checked) {
+        if (window.serialUI.estopActive) {
+          alert('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi về Home.');
+          return;
+        }
+        this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
         window.serialUI.homeRobot();
+      } else {
+        this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
       }
     };
   }
@@ -1104,27 +1228,32 @@ class AppController {
   setupViewportTools() {
     const btnTrans = document.getElementById('btn-gizmo-translate');
     const btnRot = document.getElementById('btn-gizmo-rotate');
+    const btnScale = document.getElementById('btn-gizmo-scale');
     const btnHide = document.getElementById('btn-gizmo-hide');
+    const setActiveBtn = (activeBtn) => {
+      [btnTrans, btnRot, btnScale, btnHide].forEach(b => b && b.classList.toggle('active', b === activeBtn));
+    };
 
     btnTrans.onclick = () => {
       this.viewport.setGizmoMode('translate');
-      btnTrans.classList.add('active');
-      btnRot.classList.remove('active');
-      btnHide.classList.remove('active');
+      setActiveBtn(btnTrans);
     };
 
     btnRot.onclick = () => {
       this.viewport.setGizmoMode('rotate');
-      btnRot.classList.add('active');
-      btnTrans.classList.remove('active');
-      btnHide.classList.remove('active');
+      setActiveBtn(btnRot);
     };
+
+    if (btnScale) {
+      btnScale.onclick = () => {
+        this.viewport.setGizmoMode('scale');
+        setActiveBtn(btnScale);
+      };
+    }
 
     btnHide.onclick = () => {
       this.viewport.setGizmoMode('hide');
-      btnHide.classList.add('active');
-      btnTrans.classList.remove('active');
-      btnRot.classList.remove('active');
+      setActiveBtn(btnHide);
     };
 
     document.getElementById('btn-cam-iso').onclick = () => this.viewport.setCameraView('iso');
@@ -1219,12 +1348,20 @@ class AppController {
       if (obj && obj.mesh) {
         const deg = (r) => Math.round(THREE.MathUtils.radToDeg(r) * 10) / 10;
         const rnd = (v) => Math.round(v * 10) / 10;
+        const r2 = (v) => Math.round(v * 100) / 100;
         document.getElementById('insp-pos-x').value = rnd(obj.mesh.position.x);
         document.getElementById('insp-pos-y').value = rnd(-obj.mesh.position.z);
         document.getElementById('insp-pos-z').value = rnd(obj.mesh.position.y);
         document.getElementById('insp-rot-x').value = deg(obj.mesh.rotation.x);
         document.getElementById('insp-rot-y').value = deg(-obj.mesh.rotation.z);
         document.getElementById('insp-rot-z').value = deg(obj.mesh.rotation.y);
+        const sxEl = document.getElementById('insp-scale-x');
+        const syEl = document.getElementById('insp-scale-y');
+        const szEl = document.getElementById('insp-scale-z');
+        if (sxEl) sxEl.value = r2(obj.mesh.scale.x);
+        if (syEl) syEl.value = r2(obj.mesh.scale.z);
+        if (szEl) szEl.value = r2(obj.mesh.scale.y);
+        this.stlManager.refreshSafetyEnvelope?.();
       }
       return;
     }
@@ -1244,8 +1381,16 @@ class AppController {
         type: 'ik',
         pose: pose,
         current_joints: this.robot.joints,
-        tcp_offset: tcpOff
+        tcp_offset: tcpOff,
+        sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0]
       }));
+    } else {
+      this.updateHUDStatus("⚠️ Mất kết nối WebSocket tới Backend Python!", "danger");
+      const alertEl = document.getElementById('singularity-alert');
+      if (alertEl) {
+        alertEl.style.color = "var(--danger)";
+        alertEl.innerText = "⚠️ Chưa kết nối được Python backend (WebSocket)!";
+      }
     }
   }
 
@@ -1257,28 +1402,87 @@ class AppController {
         let msg = "⚠️ Cảnh báo kỳ dị: ";
         if (result.singularities.wrist_singularity) msg += "Cổ tay (J5 ≈ 0°) ";
         if (result.singularities.shoulder_singularity) msg += "Trục vai ";
+        if (result.singularities.elbow_singularity) msg += "Khuỷu tay ";
         alertEl.style.color = "var(--warning)";
         alertEl.innerText = msg;
         this.updateHUDStatus(msg, "warning");
       } else {
+        const errInfo = (result.pos_error_mm !== undefined) ? ` (sai số ${result.pos_error_mm} mm)` : '';
         alertEl.style.color = "var(--success)";
-        alertEl.innerText = "✅ Trạng thái động học bình thường";
+        alertEl.innerText = `✅ Trạng thái động học bình thường${errInfo}`;
         this.updateHUDStatus("LAKRobo6 Sẵn Sàng", "normal");
       }
     } else {
+      const detail = result.error || (result.violations && result.violations.join('; ')) || "Vượt tầm với hoặc vi phạm giới hạn khớp!";
       alertEl.style.color = "var(--danger)";
-      alertEl.innerText = "⛔ Vượt tầm với hoặc vi phạm giới hạn khớp!";
-      this.updateHUDStatus("Vượt Tầm Với (Out of Reach)", "danger");
+      alertEl.innerText = `⛔ ${detail}`;
+      this.updateHUDStatus(detail, "danger");
     }
   }
 
   handleFKResult(result) {}
 
+  setupObstacleQuickButtons() {
+    const btnBox = document.getElementById('btn-add-prim-box');
+    if (btnBox) btnBox.onclick = () => this.stlManager.addPrimitiveBox();
+    const btnCyl = document.getElementById('btn-add-prim-cyl');
+    if (btnCyl) btnCyl.onclick = () => this.stlManager.addPrimitiveCylinder();
+    const chkEnv = document.getElementById('chk-show-safety-env');
+    if (chkEnv) chkEnv.onchange = (e) => this.stlManager.setSafetyEnvelopeVisible(e.target.checked);
+  }
+
+  setupLiveHardwareToggle() {
+    const chk = document.getElementById('chk-sync-hw-jog');
+    const sub = document.getElementById('hw-safety-sub');
+    const pill = document.getElementById('hud-mode-pill');
+    if (!chk) return;
+    const syncUI = () => {
+      const live = !!chk.checked;
+      if (sub) {
+        sub.textContent = live
+          ? 'ĐANG BẬT — mọi chuyển động sẽ gửi xuống cánh tay thật!'
+          : 'Tắt — kéo mô phỏng không làm robot thật chạy';
+      }
+      if (pill) {
+        pill.textContent = live ? 'LIVE HW' : 'SIM ONLY';
+        pill.classList.toggle('live', live);
+      }
+    };
+    chk.addEventListener('change', () => {
+      if (chk.checked && !this.serialUI?.isConnected) {
+        this.toast('Chưa kết nối cổng USB STM32 — chỉ đang ở chế độ chờ Live Jog', 'warning');
+      } else if (chk.checked) {
+        this.toast('Đã BẬT gửi lệnh thực tế (Live Jog) — cẩn thận va chạm!', 'warning');
+      } else {
+        this.toast('Đã chuyển về chế độ Chỉ Mô Phỏng (an toàn)', 'success');
+      }
+      syncUI();
+    });
+    syncUI();
+  }
+
+  toast(message, type = 'info', durationMs = 2800) {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = String(message);
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.25s ease';
+      setTimeout(() => el.remove(), 260);
+    }, durationMs);
+  }
+
   updateHUDStatus(text, statusType) {
-    document.getElementById('hud-status-text').innerText = text;
+    const el = document.getElementById('hud-status-text');
+    if (el) el.innerText = text;
     const dot = document.getElementById('hud-status-dot');
+    if (!dot) return;
     dot.className = 'status-dot';
     if (statusType === 'danger') dot.classList.add('danger');
+    else if (statusType === 'warning') dot.classList.add('warning');
   }
 }
 

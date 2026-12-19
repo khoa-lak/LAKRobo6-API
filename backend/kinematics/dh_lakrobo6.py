@@ -1,5 +1,5 @@
 """
-Denavit-Hartenberg (DH) parameters and kinematic constraints for LAKRobo6 6-DOF.
+Denavit-Hartenberg (DH) parameters, joint offsets, and kinematic constraints for LAKRobo6 6-DOF.
 Supports dynamic runtime updates and multi-model robot persistence.
 Distances in mm, angles in radians (internal) and degrees (UI/API).
 """
@@ -25,8 +25,17 @@ DEFAULT_LINK_OFFSETS = [
     {"link": 6, "name": "Part 6: Mặt Bích (Khâu J6)",     "dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "pivot_dx": 0.0, "pivot_dy": 0.0, "pivot_dz": 0.0, "pivot_rx": 0.0, "pivot_ry": 0.0, "pivot_rz": 0.0, "scale": 1.0, "coord_mode": "dh_joint", "align_mode": "cad", "stl_up_axis": "z", "rot_axis": "z", "auto_center": False, "deleted": False, "stl_file": None},
 ]
 
+# Single source of truth for App <-> STM32 Hardware joint sign mapping
+APP_TO_HW_SIGN = [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0]
+
+# Matching robot.js _applyJointNodeRotation() exactly:
+# J3, J4, J5 invert input angle; J1 negates totalDeg (including sim_home_offset).
+INVERT_SIM_JOINTS = (False, False, True, True, True, False)
+NEGATE_TOTAL_JOINTS = (True, False, False, False, False, False)
+
 CURRENT_DH_TABLE_DEG = copy.deepcopy(DEFAULT_DH_TABLE_DEG)
 CURRENT_LINK_OFFSETS = copy.deepcopy(DEFAULT_LINK_OFFSETS)
+CURRENT_SIM_HOME_OFFSETS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 D1 = 118.0
 A2 = 145.0
@@ -36,6 +45,49 @@ D6 = 70.0
 
 DH_PARAMS = []
 JOINT_LIMITS_DEG = []
+
+
+def effective_joint_angle_deg(joint_idx: int, angle_deg: float, sim_home_offsets: list[float] | None = None) -> float:
+    """
+    Converts a user/app joint angle (deg) to the physical 3D chain rotation angle (deg),
+    matching frontend/js/robot.js _applyJointNodeRotation() exactly.
+    """
+    offs = sim_home_offsets if sim_home_offsets is not None else CURRENT_SIM_HOME_OFFSETS
+    offset = float(offs[joint_idx]) if joint_idx < len(offs) else 0.0
+    directed = -float(angle_deg) if INVERT_SIM_JOINTS[joint_idx] else float(angle_deg)
+    total = directed + offset
+    return -total if NEGATE_TOTAL_JOINTS[joint_idx] else total
+
+
+def get_sim_home_offsets() -> list[float]:
+    return list(CURRENT_SIM_HOME_OFFSETS)
+
+
+def set_sim_home_offsets(offsets: list[float]) -> list[float]:
+    global CURRENT_SIM_HOME_OFFSETS
+    if not isinstance(offsets, (list, tuple)) or len(offsets) < 6:
+        return get_sim_home_offsets()
+    CURRENT_SIM_HOME_OFFSETS = [float(offsets[i]) if offsets[i] is not None else 0.0 for i in range(6)]
+    return get_sim_home_offsets()
+
+
+def clamp_joints_to_limits(joints_deg: list[float]) -> list[float]:
+    clamped = []
+    for i in range(6):
+        val = float(joints_deg[i]) if i < len(joints_deg) else 0.0
+        lo, hi = JOINT_LIMITS_DEG[i] if i < len(JOINT_LIMITS_DEG) else (-180.0, 180.0)
+        clamped.append(float(np.clip(val, lo, hi)))
+    return clamped
+
+
+def validate_joint_limits(joints_deg: list[float], tol_deg: float = 0.01) -> tuple[bool, list[str]]:
+    violations = []
+    for i in range(min(6, len(joints_deg))):
+        lo, hi = JOINT_LIMITS_DEG[i] if i < len(JOINT_LIMITS_DEG) else (-180.0, 180.0)
+        angle = float(joints_deg[i])
+        if angle < lo - tol_deg or angle > hi + tol_deg:
+            violations.append(f"J{i+1}: {angle:.2f}° ngoài phạm vi [{lo}°, {hi}°]")
+    return (len(violations) == 0), violations
 
 
 def _rebuild_runtime_dh():
@@ -50,10 +102,11 @@ def _rebuild_runtime_dh():
             "d": float(row.get("d", 0.0)),
             "offset": float(np.radians(row.get("offset_deg", 0.0)))
         })
-        JOINT_LIMITS_DEG.append([
-            float(row.get("min_deg", -180.0)),
-            float(row.get("max_deg", 180.0))
-        ])
+        lo = float(row.get("min_deg", -180.0))
+        hi = float(row.get("max_deg", 180.0))
+        if lo > hi:
+            lo, hi = hi, lo
+        JOINT_LIMITS_DEG.append([lo, hi])
 
     if len(CURRENT_DH_TABLE_DEG) >= 6:
         D1 = float(CURRENT_DH_TABLE_DEG[0].get("d", 118.0))
@@ -75,6 +128,13 @@ def set_dh_table_deg(new_table: list[dict]) -> list[dict]:
     updated = []
     for i, row in enumerate(new_table):
         default_row = DEFAULT_DH_TABLE_DEG[i]
+        lo = float(row.get("min_deg", default_row["min_deg"]))
+        hi = float(row.get("max_deg", default_row["max_deg"]))
+        if lo > hi:
+            lo, hi = hi, lo
+        axis = str(row.get("rot_axis", default_row["rot_axis"])).lower()
+        if axis not in ("x", "y", "z"):
+            axis = default_row["rot_axis"]
         updated.append({
             "joint": i + 1,
             "name": str(row.get("name", default_row["name"])),
@@ -82,12 +142,12 @@ def set_dh_table_deg(new_table: list[dict]) -> list[dict]:
             "alpha_deg": float(row.get("alpha_deg", default_row["alpha_deg"])),
             "d": float(row.get("d", default_row["d"])),
             "offset_deg": float(row.get("offset_deg", default_row["offset_deg"])),
-            "min_deg": float(row.get("min_deg", default_row["min_deg"])),
-            "max_deg": float(row.get("max_deg", default_row["max_deg"])),
+            "min_deg": lo,
+            "max_deg": hi,
             "jx": float(row.get("jx", 0.0)),
             "jy": float(row.get("jy", 0.0)),
             "jz": float(row.get("jz", 0.0)),
-            "rot_axis": str(row.get("rot_axis", default_row["rot_axis"])),
+            "rot_axis": axis,
         })
     CURRENT_DH_TABLE_DEG = updated
     _rebuild_runtime_dh()
@@ -127,14 +187,24 @@ def set_link_offsets(new_offsets: list[dict]) -> list[dict]:
             "pivot_rx": float(row.get("pivot_rx", 0.0)),
             "pivot_ry": float(row.get("pivot_ry", 0.0)),
             "pivot_rz": float(row.get("pivot_rz", 0.0)),
-            "scale": float(row.get("scale", 1.0)),
+            "scale": max(1e-4, float(row.get("scale", 1.0))),
             "coord_mode": str(row.get("coord_mode", CURRENT_LINK_OFFSETS[i].get("coord_mode", "dh_joint"))),
             "align_mode": str(row.get("align_mode", CURRENT_LINK_OFFSETS[i].get("align_mode", "cad"))),
             "stl_up_axis": str(row.get("stl_up_axis", CURRENT_LINK_OFFSETS[i].get("stl_up_axis", "z"))),
             "rot_axis": str(row.get("rot_axis", CURRENT_LINK_OFFSETS[i].get("rot_axis", def_row["rot_axis"]))),
             "auto_center": bool(row.get("auto_center", CURRENT_LINK_OFFSETS[i].get("auto_center", False))),
             "deleted": bool(row.get("deleted", CURRENT_LINK_OFFSETS[i].get("deleted", False))),
-            "stl_file": row.get("stl_file", CURRENT_LINK_OFFSETS[i].get("stl_file"))
+            "stl_file": row.get("stl_file", CURRENT_LINK_OFFSETS[i].get("stl_file")),
+            "block_shape": str(row.get("block_shape", CURRENT_LINK_OFFSETS[i].get("block_shape") or "auto")),
+            "block_size": (
+                {
+                    "w": max(0.0, float(row["block_size"].get("w", 0.0))),
+                    "d": max(0.0, float(row["block_size"].get("d", 0.0))),
+                    "h": max(0.0, float(row["block_size"].get("h", 0.0))),
+                }
+                if isinstance(row.get("block_size"), dict)
+                else CURRENT_LINK_OFFSETS[i].get("block_size")
+            ),
         })
     CURRENT_LINK_OFFSETS = updated
     return get_link_offsets()

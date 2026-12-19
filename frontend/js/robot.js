@@ -184,12 +184,32 @@ class RobotModel {
     for (let i = 0; i <= 6; i++) {
       const isSelected = (i === linkIndex);
       if (this.linkMaterials[i]) {
-        this.linkMaterials[i].emissive.setHex(isSelected ? 0x004d66 : 0x000000);
+        this.linkMaterials[i].emissive.setHex(
+          this._collidingLinks?.has(i) ? 0x991b1b : (isSelected ? 0x004d66 : 0x000000)
+        );
       }
       if (this.partOriginFrames[i]) {
         this.partOriginFrames[i].visible = isSelected;
       }
     }
+  }
+
+  setCollisionHighlight(linkIndices) {
+    this._collidingLinks = new Set(Array.isArray(linkIndices) ? linkIndices : []);
+    for (let i = 0; i <= 6; i++) {
+      if (!this.linkMaterials[i]) continue;
+      if (this._collidingLinks.has(i)) {
+        this.linkMaterials[i].emissive.setHex(0x991b1b);
+      } else if (i === this.selectedLinkIndex) {
+        this.linkMaterials[i].emissive.setHex(0x004d66);
+      } else {
+        this.linkMaterials[i].emissive.setHex(0x000000);
+      }
+    }
+  }
+
+  clearCollisionHighlight() {
+    this.setCollisionHighlight([]);
   }
 
   setDHJointAxesVisible(visible) {
@@ -513,7 +533,15 @@ class RobotModel {
         rot_axis: o.rot_axis || this.linkOffsets[i]?.rot_axis || (["z","z","y","y","z","y","z"][i]),
         auto_center: o.auto_center !== undefined ? !!o.auto_center : false,
         deleted: !!o.deleted,
-        stl_file: o.stl_file !== undefined ? o.stl_file : (this.linkOffsets[i]?.stl_file || null)
+        stl_file: o.stl_file !== undefined ? o.stl_file : (this.linkOffsets[i]?.stl_file || null),
+        block_shape: o.block_shape || this.linkOffsets[i]?.block_shape || "auto",
+        block_size: (o.block_size && typeof o.block_size === 'object')
+          ? {
+              w: Math.max(0, parseFloat(o.block_size.w) || 0),
+              d: Math.max(0, parseFloat(o.block_size.d) || 0),
+              h: Math.max(0, parseFloat(o.block_size.h) || 0)
+            }
+          : (this.linkOffsets[i]?.block_size || null)
       };
     });
 
@@ -633,87 +661,249 @@ class RobotModel {
     };
   }
 
+  _createLinkConnector(endVec, radius, mat, boxStyle = false) {
+    const group = new THREE.Group();
+    const len = endVec.length();
+    if (len < 1.0) return group;
+    const dir = endVec.clone().normalize();
+    const up = new THREE.Vector3(0, 1, 0);
+    const quat = new THREE.Quaternion().setFromUnitVectors(up, dir);
+    const geo = boxStyle
+      ? new THREE.BoxGeometry(radius * 1.9, len, radius * 1.6)
+      : new THREE.CylinderGeometry(radius * 0.85, radius, len, 20);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.copy(endVec).multiplyScalar(0.5);
+    mesh.quaternion.copy(quat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+    return group;
+  }
+
+  _createJointDrum(axis, radius, width, mat) {
+    const ax = (axis || 'y').toLowerCase();
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, 24), mat);
+    if (ax === 'x') {
+      drum.rotation.z = Math.PI / 2;
+    } else if (ax === 'y') {
+      // Robotics Y is Three.js -Z
+      drum.rotation.x = Math.PI / 2;
+    }
+    drum.castShadow = true;
+    drum.receiveShadow = true;
+    return drum;
+  }
+
+  getDefaultBlockSpec(linkIndex) {
+    const jNodes = [this.j1Node, this.j2Node, this.j3Node, this.j4Node, this.j5Node, this.j6Node];
+    const nextLen = (linkIndex < 6 && jNodes[linkIndex]) ? Math.round(jNodes[linkIndex].position.length()) : 12;
+    const defaults = [
+      { shape: 'cylinder', w: 136, d: 136, h: nextLen || 120 }, // Part 0 Base
+      { shape: 'box',      w: 48,  d: 48,  h: nextLen || 42  }, // Part 1 Shoulder J1
+      { shape: 'box',      w: 38,  d: 32,  h: nextLen || 160 }, // Part 2 Upper arm J2
+      { shape: 'cylinder', w: 52,  d: 52,  h: nextLen || 52  }, // Part 3 Elbow J3
+      { shape: 'cylinder', w: 40,  d: 40,  h: nextLen || 180 }, // Part 4 Forearm J4
+      { shape: 'cylinder', w: 42,  d: 42,  h: nextLen || 65  }, // Part 5 Wrist J5
+      { shape: 'cylinder', w: 48,  d: 48,  h: 12              }, // Part 6 Flange J6
+    ];
+    const base = defaults[linkIndex] || defaults[0];
+    const off = this.linkOffsets[linkIndex] || {};
+    const sz = off.block_size || {};
+    return {
+      shape: (off.block_shape && off.block_shape !== 'auto') ? off.block_shape : base.shape,
+      raw_shape: off.block_shape || 'auto',
+      w: (sz.w && sz.w > 0) ? sz.w : base.w,
+      d: (sz.d && sz.d > 0) ? sz.d : base.d,
+      h: (sz.h && sz.h > 0) ? sz.h : base.h,
+      has_custom: !!(off.block_size && (sz.w > 0 || sz.d > 0 || sz.h > 0)) || (off.block_shape && off.block_shape !== 'auto')
+    };
+  }
+
+  setDefaultBlockSize(linkIndex, { shape, w, d, h }) {
+    const off = this.linkOffsets[linkIndex];
+    if (!off) return;
+    off.block_shape = shape || 'auto';
+    if (w === null && d === null && h === null) {
+      off.block_size = null;
+    } else {
+      off.block_size = {
+        w: Math.max(0, parseFloat(w) || 0),
+        d: Math.max(0, parseFloat(d) || 0),
+        h: Math.max(0, parseFloat(h) || 0)
+      };
+    }
+    if (!this.hasCustomSTL[linkIndex] && this.meshHolders[linkIndex]) {
+      if (this.linkMeshes[linkIndex]) {
+        this.meshHolders[linkIndex].remove(this.linkMeshes[linkIndex]);
+        this.linkMeshes[linkIndex] = null;
+      }
+      if (!off.deleted) {
+        const mesh = this.createDefaultMeshForLink(linkIndex);
+        this.tagMeshHierarchy(mesh, linkIndex);
+        this.meshHolders[linkIndex].add(mesh);
+        this.linkMeshes[linkIndex] = mesh;
+      }
+    }
+  }
+
   createDefaultMeshForLink(linkIndex) {
-    const d1 = Math.max(20, parseFloat(this.dhTable[0]?.d) || 118);
-    const a2 = Math.max(20, parseFloat(this.dhTable[1]?.a) || 145);
-    const d4 = Math.max(20, parseFloat(this.dhTable[3]?.d) || 175);
     const mat = this.linkMaterials[linkIndex];
+    const matJoint = this.linkMaterials[0];
+    const jNodes = [this.j1Node, this.j2Node, this.j3Node, this.j4Node, this.j5Node, this.j6Node];
+    const nextVec = (linkIndex < 6 && jNodes[linkIndex])
+      ? jNodes[linkIndex].position.clone()
+      : new THREE.Vector3(0, 0, 0);
+    const defaultAxes = ['z', 'z', 'y', 'y', 'z', 'y', 'z'];
+    const jointAxis = (linkIndex > 0 && this.dhTable[linkIndex - 1]?.rot_axis)
+      ? this.dhTable[linkIndex - 1].rot_axis
+      : defaultAxes[linkIndex];
+
+    const off = this.linkOffsets[linkIndex] || {};
+    const sz = off.block_size || {};
+    const customShape = (off.block_shape && off.block_shape !== 'auto') ? off.block_shape : null;
+    const customW = (sz.w && sz.w > 0) ? sz.w : 0;
+    const customD = (sz.d && sz.d > 0) ? sz.d : 0;
+    const customH = (sz.h && sz.h > 0) ? sz.h : 0;
+
+    const group = new THREE.Group();
+
+    // Custom explicit box / cylinder override (per-model only, does not touch default template)
+    if (customShape === 'box' || customShape === 'cylinder') {
+      const wVal = customW || 48;
+      const dVal = customD || wVal;
+      const autoLen = nextVec.length() >= 1 ? nextVec.length() : (linkIndex === 6 ? 12 : 60);
+      const lenVal = customH || autoLen;
+
+      let mesh;
+      if (customShape === 'box') {
+        mesh = new THREE.Mesh(new THREE.BoxGeometry(wVal, lenVal, dVal), mat);
+      } else {
+        mesh = new THREE.Mesh(new THREE.CylinderGeometry(wVal / 2, dVal / 2, lenVal, 28), mat);
+      }
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+
+      if (nextVec.length() >= 1.0 && !customH) {
+        const dir = nextVec.clone().normalize();
+        mesh.position.copy(nextVec).multiplyScalar(0.5);
+        mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      } else if (nextVec.length() >= 1.0) {
+        const dir = nextVec.clone().normalize();
+        mesh.position.copy(dir).multiplyScalar(lenVal / 2);
+        mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      } else {
+        mesh.position.y = lenVal / 2;
+      }
+      group.add(mesh);
+      return group;
+    }
 
     switch (linkIndex) {
       case 0: {
-        const group = new THREE.Group();
-        const baseH = Math.min(40, d1 * 0.35);
-        const postH = Math.max(10, d1 - baseH);
-        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(70, 80, baseH, 32), mat);
-        cyl.position.y = baseH / 2;
-        cyl.castShadow = true;
-        group.add(cyl);
+        // Base plate + pedestal connecting (0,0,0) -> J1
+        const h = customH || Math.max(20, nextVec.y || 120);
+        const plateR = customW ? customW / 2 : 70;
+        const postR = customD ? customD / 2 : Math.min(44, plateR * 0.65);
+        const baseH = Math.min(28, h * 0.3);
+        const plate = new THREE.Mesh(new THREE.CylinderGeometry(plateR, plateR * 1.08, baseH, 32), mat);
+        plate.position.y = baseH / 2;
+        plate.castShadow = true;
+        plate.receiveShadow = true;
+        group.add(plate);
 
-        const lug = new THREE.Mesh(new THREE.BoxGeometry(30, baseH * 0.8, 35), mat);
-        lug.position.set(70, baseH * 0.4, 0);
-        group.add(lug);
+        const frontMark = new THREE.Mesh(new THREE.BoxGeometry(Math.max(14, plateR * 0.32), baseH * 0.85, Math.max(14, plateR * 0.3)), matJoint);
+        frontMark.position.set(plateR * 0.92, baseH * 0.42, 0);
+        group.add(frontMark);
 
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(48, 52, postH, 24), mat);
-        post.position.y = baseH + postH / 2;
-        post.castShadow = true;
-        group.add(post);
+        const targetVec = customH ? new THREE.Vector3(0, customH, 0) : nextVec;
+        if (targetVec.length() > baseH) {
+          const postStart = new THREE.Vector3(0, baseH, 0);
+          const postDelta = targetVec.clone().sub(postStart);
+          const post = this._createLinkConnector(postDelta, postR, mat, false);
+          post.position.copy(postStart);
+          group.add(post);
+        }
         return group;
       }
       case 1: {
-        const group = new THREE.Group();
-        const body = new THREE.Mesh(new THREE.BoxGeometry(72, 68, 76), mat);
-        body.position.y = 34;
-        body.castShadow = true;
-        group.add(body);
-        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(38, 38, 84, 24), mat);
-        cyl.rotation.x = Math.PI / 2;
-        cyl.position.y = 34;
-        group.add(cyl);
+        // Rotating waist hub at J1 + exact connector arm to J2
+        const rHub = customW ? customW / 2 : 42;
+        const wHub = customD || 28;
+        group.add(this._createJointDrum(jointAxis, rHub, wHub, mat));
+        if (nextVec.length() >= 1.0 || customH) {
+          const vec = customH && nextVec.length() >= 1.0 ? nextVec.clone().normalize().multiplyScalar(customH) : (customH ? new THREE.Vector3(0, customH, 0) : nextVec);
+          group.add(this._createLinkConnector(vec, customW ? customW / 2 : 24, mat, true));
+        } else {
+          const cap = new THREE.Mesh(new THREE.CylinderGeometry(rHub * 0.82, rHub * 0.9, Math.max(24, wHub * 1.4), 24), mat);
+          cap.position.y = Math.max(12, wHub * 0.6);
+          cap.castShadow = true;
+          group.add(cap);
+        }
         return group;
       }
       case 2: {
-        const group = new THREE.Group();
-        const arm = new THREE.Mesh(new THREE.BoxGeometry(46, a2, 46), mat);
-        arm.position.y = a2 / 2;
-        arm.castShadow = true;
-        group.add(arm);
+        // Upper arm: servo drum at J2 + parametric beam connecting exactly J2 -> J3
+        const rad = customW ? customW / 2 : 20;
+        const depth = customD || 56;
+        group.add(this._createJointDrum(jointAxis, Math.max(14, rad * 1.4), depth, matJoint));
+        const vec = (customH && nextVec.length() >= 1.0) ? nextVec.clone().normalize().multiplyScalar(customH) : (customH ? new THREE.Vector3(0, customH, 0) : nextVec);
+        if (vec.length() >= 1.0) {
+          group.add(this._createLinkConnector(vec, rad, mat, true));
+        }
         return group;
       }
       case 3: {
-        const group = new THREE.Group();
-        const elbow = new THREE.Mesh(new THREE.BoxGeometry(58, 58, 64), mat);
-        elbow.castShadow = true;
-        group.add(elbow);
+        // Elbow: servo drum at J3 + exact connector J3 -> J4
+        const rad = customW ? customW / 2 : 26;
+        const depth = customD || 52;
+        group.add(this._createJointDrum(jointAxis, rad, depth, matJoint));
+        const vec = (customH && nextVec.length() >= 1.0) ? nextVec.clone().normalize().multiplyScalar(customH) : nextVec;
+        if (vec.length() >= 1.0) {
+          group.add(this._createLinkConnector(vec, Math.max(10, rad * 0.7), mat, false));
+        }
         return group;
       }
       case 4: {
-        const group = new THREE.Group();
-        const arm = new THREE.Mesh(new THREE.CylinderGeometry(28, 34, d4, 24), mat);
-        arm.position.y = d4 / 2;
-        arm.castShadow = true;
-        group.add(arm);
-        const fin = new THREE.Mesh(new THREE.BoxGeometry(44, d4 * 0.5, 16), mat);
-        fin.position.y = d4 * 0.45;
-        group.add(fin);
+        // Forearm: tapered cylindrical shaft connecting exactly J4 -> J5
+        const rad = customW ? customW / 2 : 20;
+        const depth = customD || 30;
+        group.add(this._createJointDrum(jointAxis, Math.max(12, rad * 1.15), depth, mat));
+        const vec = (customH && nextVec.length() >= 1.0) ? nextVec.clone().normalize().multiplyScalar(customH) : (customH ? new THREE.Vector3(0, customH, 0) : nextVec);
+        if (vec.length() >= 1.0) {
+          group.add(this._createLinkConnector(vec, rad, mat, false));
+        }
         return group;
       }
       case 5: {
-        const group = new THREE.Group();
-        const wrist = new THREE.Mesh(new THREE.BoxGeometry(46, 46, 52), mat);
-        wrist.castShadow = true;
-        group.add(wrist);
+        // Wrist pitch hub at J5 + exact connector J5 -> J6
+        const rad = customW ? customW / 2 : 21;
+        const depth = customD || 42;
+        group.add(this._createJointDrum(jointAxis, rad, depth, matJoint));
+        const vec = (customH && nextVec.length() >= 1.0) ? nextVec.clone().normalize().multiplyScalar(customH) : (customH ? new THREE.Vector3(0, customH, 0) : nextVec);
+        if (vec.length() >= 1.0) {
+          group.add(this._createLinkConnector(vec, Math.max(10, rad * 0.75), mat, false));
+        }
         return group;
       }
       case 6:
       default: {
-        const group = new THREE.Group();
-        const flange = new THREE.Mesh(new THREE.CylinderGeometry(30, 30, 16, 24), mat);
-        flange.position.y = 8;
+        // Precision flange plate with keyway + 4 bolt markers
+        const rad = customW ? customW / 2 : 24;
+        const thickness = customH || 12;
+        const flange = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, thickness, 28), mat);
+        flange.position.y = thickness / 2;
         flange.castShadow = true;
         group.add(flange);
-        const keyway = new THREE.Mesh(new THREE.BoxGeometry(12, 16, 12), mat);
-        keyway.position.set(24, 8, 0);
+        const keyway = new THREE.Mesh(new THREE.BoxGeometry(Math.max(6, rad * 0.42), thickness, Math.max(5, rad * 0.34)), matJoint);
+        keyway.position.set(rad * 0.8, thickness / 2, 0);
         group.add(keyway);
+        const boltGeo = new THREE.CylinderGeometry(Math.max(1.8, rad * 0.1), Math.max(1.8, rad * 0.1), thickness + 2, 10);
+        for (let b = 0; b < 4; b++) {
+          const ang = (b * Math.PI) / 2 + Math.PI / 4;
+          const bolt = new THREE.Mesh(boltGeo, matJoint);
+          bolt.position.set(Math.cos(ang) * rad * 0.58, thickness / 2, Math.sin(ang) * rad * 0.58);
+          group.add(bolt);
+        }
         return group;
       }
     }
@@ -778,10 +968,12 @@ class RobotModel {
 
   updateTCPTransform() {
     this.tcpTarget.position.set(this.tcpOffset.x, this.tcpOffset.z, -this.tcpOffset.y);
+    // Robotics intrinsic ZYX (Rz(yaw) * Ry(pitch) * Rx(roll)) maps to Three.js 'YZX'
     this.tcpTarget.rotation.set(
       THREE.MathUtils.degToRad(this.tcpOffset.roll),
       THREE.MathUtils.degToRad(this.tcpOffset.yaw),
-      THREE.MathUtils.degToRad(-this.tcpOffset.pitch)
+      THREE.MathUtils.degToRad(-this.tcpOffset.pitch),
+      'YZX'
     );
     this.root.updateMatrixWorld(true);
   }
@@ -792,7 +984,8 @@ class RobotModel {
     this.tcpTarget.getWorldPosition(worldPos);
     this.tcpTarget.getWorldQuaternion(worldQuat);
 
-    const euler = new THREE.Euler().setFromQuaternion(worldQuat, 'XYZ');
+    // Match backend forward.py intrinsic ZYX (Rz(yaw) * Ry(pitch) * Rx(roll)) convention
+    const euler = new THREE.Euler().setFromQuaternion(worldQuat, 'YZX');
     return {
       x: Math.round(worldPos.x * 100) / 100,
       y: Math.round(-worldPos.z * 100) / 100,
@@ -996,6 +1189,8 @@ class RobotModel {
         this.linkOffsets[i].pivot_ry = 0;
         this.linkOffsets[i].pivot_rz = 0;
         this.linkOffsets[i].scale = 1.0;
+        this.linkOffsets[i].block_shape = "auto";
+        this.linkOffsets[i].block_size = null;
       }
     }
     this.applyDHGeometry();
