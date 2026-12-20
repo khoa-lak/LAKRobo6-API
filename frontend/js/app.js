@@ -19,6 +19,8 @@ class AppController {
     this.activeWorkspace = 'ws-assembly';
     this.selectedTargetType = null; // 'robot_link' | 'workcell' | null
     this.selectedPartIndex = -1;
+    this.inspFrameMode = 'ref'; // 'ref' (0,0,0) | 'parent' (Theo J trước)
+    this._lastPartWorldPos = null;
     this.undoStack = [];
     this.redoStack = [];
 
@@ -61,11 +63,16 @@ class AppController {
     this.renderDHEditorTable();
     this.syncFromJoints([0, 0, 0, 0, 0, 0]);
 
-    // Auto-load active Robot Arm Model + motor settings from backend, then apply saved 3D Home offsets
+    // Auto-load active Robot Arm Model + motor settings from backend; only apply global sim_home_offset if model has no custom one
     Promise.all([
       Promise.resolve(this.stlManager.loadSavedProfileFromServer()),
       Promise.resolve(this.serialUI?.loadMotorSettingsFromBackend?.())
     ]).then(([, cfg]) => {
+      if (this.robot.hasCustomSimHome) {
+        this.syncFromJoints(this.robot.joints);
+        this.serialUI?.logMessage?.('SYS', `Đã giữ Offset 3D riêng của model: [${this.robot.simHomeOffsets.join(', ')}]`);
+        return;
+      }
       const offsets = cfg?.sim_home_offset || this.serialUI?.getMotorSettings?.()?.sim_home_offset;
       if (Array.isArray(offsets) && offsets.length >= 6) {
         this.robot.setSimHomeOffsets(offsets);
@@ -260,78 +267,150 @@ class AppController {
         e.preventDefault();
         this.redo();
       } else if (e.key === 'Escape') {
+        if (this.viewport.measureMode && this.viewport.cancelPendingMeasure()) {
+          return;
+        }
         this._closeAllMenus?.();
+        document.querySelectorAll('.vp-popover-wrap.open').forEach(p => p.classList.remove('open'));
         this.deselectPart();
-      } else if (e.key === 'Delete' && document.activeElement?.tagName !== 'INPUT') {
+      } else if (e.key === 'Delete' && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
         if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
           this.pushUndoState();
           await this.stlManager.deleteSinglePart(this.selectedPartIndex);
         } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
           this.stlManager.removeWorkcellObject(this.selectedPartIndex);
         }
+      } else if (!ctrl && !e.altKey && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        const k = e.key.toLowerCase();
+        if (k === 'w') document.getElementById('btn-gizmo-translate')?.click();
+        else if (k === 'e') document.getElementById('btn-gizmo-rotate')?.click();
+        else if (k === 'r') document.getElementById('btn-gizmo-scale')?.click();
+        else if (k === 'f') document.getElementById('btn-cam-fit')?.click();
+        else if (k === 'x') {
+          const next = (this.robot.renderMode === 'xray') ? 'shaded' : 'xray';
+          this._setViewportRenderMode?.(next);
+        } else if (k === '1') this.viewport.setCameraView('front');
+        else if (k === '3') this.viewport.setCameraView('right');
+        else if (k === '7') this.viewport.setCameraView('top');
+        else if (k === '0') this.viewport.setCameraView('iso');
       }
     });
   }
 
-  pushUndoState() {
-    const snap = {
+  _captureSnapshot() {
+    const wc = (this.stlManager?.workcellObjects || []).map(o => ({
+      name: o.name,
+      px: o.mesh ? o.mesh.position.x : 0,
+      py: o.mesh ? o.mesh.position.y : 0,
+      pz: o.mesh ? o.mesh.position.z : 0,
+      rx: o.mesh ? o.mesh.rotation.x : 0,
+      ry: o.mesh ? o.mesh.rotation.y : 0,
+      rz: o.mesh ? o.mesh.rotation.z : 0,
+      sx: o.mesh ? o.mesh.scale.x : 1,
+      sy: o.mesh ? o.mesh.scale.y : 1,
+      sz: o.mesh ? o.mesh.scale.z : 1
+    }));
+    return {
       linkOffsets: JSON.parse(JSON.stringify(this.robot.linkOffsets)),
       dhTable: JSON.parse(JSON.stringify(this.robot.dhTable)),
       tcpOffset: JSON.parse(JSON.stringify(this.robot.tcpOffset)),
-      joints: [...this.robot.joints]
+      joints: [...this.robot.joints],
+      workcellTransforms: wc
     };
+  }
+
+  _applySnapshot(snap) {
+    if (!snap) return;
+    if (document.activeElement && ['INPUT', 'SELECT'].includes(document.activeElement.tagName)) {
+      document.activeElement.blur();
+    }
+    this.robot.restoreSnapshot(snap);
+
+    // Restore lightweight workcell obstacle transforms if count matches
+    const objs = this.stlManager?.workcellObjects || [];
+    if (Array.isArray(snap.workcellTransforms) && snap.workcellTransforms.length === objs.length) {
+      snap.workcellTransforms.forEach((t, idx) => {
+        const m = objs[idx]?.mesh;
+        if (!m) return;
+        m.position.set(t.px, t.py, t.pz);
+        m.rotation.set(t.rx, t.ry, t.rz);
+        m.scale.set(t.sx, t.sy, t.sz);
+      });
+      this.stlManager?.refreshSafetyEnvelope?.();
+    }
+
+    this.renderPartTreeList();
+    this.renderDHEditorTable();
+    this.syncTCPInputsFromModel();
+    this.setupFKSliders();
+    this.syncFromJoints(this.robot.joints);
+
+    if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
+      this.populateInspectorForPart(this.selectedPartIndex);
+    } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0 && objs[this.selectedPartIndex]) {
+      this.selectWorkcellObject(this.selectedPartIndex);
+    }
+
+    // Keep Python backend runtime DH/offsets in sync (without overwriting disk until Save)
+    fetch('/api/dh_config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dh_table: this.robot.dhTable,
+        link_offsets: this.robot.linkOffsets,
+        tcp_offset: this.robot.tcpOffset,
+        save_to_disk: false
+      })
+    }).catch(() => {});
+  }
+
+  pushUndoState() {
+    const snap = this._captureSnapshot();
+    const snapKey = JSON.stringify(snap);
+    if (this.undoStack.length > 0 && this.undoStack[this.undoStack.length - 1]._key === snapKey) {
+      return;
+    }
+    snap._key = snapKey;
     this.undoStack.push(snap);
-    if (this.undoStack.length > 40) this.undoStack.shift();
+    if (this.undoStack.length > 50) this.undoStack.shift();
     this.redoStack = [];
   }
 
   undo() {
     if (this.undoStack.length === 0) {
       this.updateHUDStatus('Không còn thao tác nào để hoàn tác (Undo)', 'normal');
+      this.toast?.('Không còn thao tác nào để hoàn tác', 'info');
       return;
     }
-    const currentSnap = {
-      linkOffsets: JSON.parse(JSON.stringify(this.robot.linkOffsets)),
-      dhTable: JSON.parse(JSON.stringify(this.robot.dhTable)),
-      tcpOffset: JSON.parse(JSON.stringify(this.robot.tcpOffset)),
-      joints: [...this.robot.joints]
-    };
+    const curKey = JSON.stringify(this._captureSnapshot());
+    // Skip top snapshot if identical to current state (e.g. user clicked input without editing)
+    let prev = this.undoStack.pop();
+    while (prev && prev._key === curKey && this.undoStack.length > 0) {
+      prev = this.undoStack.pop();
+    }
+    if (!prev || prev._key === curKey) {
+      this.updateHUDStatus('Không còn thao tác nào để hoàn tác (Undo)', 'normal');
+      return;
+    }
+    const currentSnap = this._captureSnapshot();
+    currentSnap._key = curKey;
     this.redoStack.push(currentSnap);
 
-    const prev = this.undoStack.pop();
-    this.robot.restoreSnapshot(prev);
-    this.renderPartTreeList();
-    this.renderDHEditorTable();
-    this.syncTCPInputsFromModel();
-    this.setupFKSliders();
-    this.syncFromJoints(this.robot.joints);
-    if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
-      this.populateInspectorForPart(this.selectedPartIndex);
-    }
+    this._applySnapshot(prev);
     this.updateHUDStatus('↩ Đã hoàn tác (Undo)', 'normal');
+    this.toast?.('↩ Đã hoàn tác (Undo)', 'info', 1500);
   }
 
   redo() {
     if (this.redoStack.length === 0) return;
-    const currentSnap = {
-      linkOffsets: JSON.parse(JSON.stringify(this.robot.linkOffsets)),
-      dhTable: JSON.parse(JSON.stringify(this.robot.dhTable)),
-      tcpOffset: JSON.parse(JSON.stringify(this.robot.tcpOffset)),
-      joints: [...this.robot.joints]
-    };
+    const currentSnap = this._captureSnapshot();
+    currentSnap._key = JSON.stringify(currentSnap);
     this.undoStack.push(currentSnap);
 
     const next = this.redoStack.pop();
-    this.robot.restoreSnapshot(next);
-    this.renderPartTreeList();
-    this.renderDHEditorTable();
-    this.syncTCPInputsFromModel();
-    this.setupFKSliders();
-    this.syncFromJoints(this.robot.joints);
-    if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
-      this.populateInspectorForPart(this.selectedPartIndex);
-    }
+    this._applySnapshot(next);
     this.updateHUDStatus('↪ Đã làm lại (Redo)', 'normal');
+    this.toast?.('↪ Đã làm lại (Redo)', 'info', 1500);
   }
 
   /* --------- 3. 3D Part Selection, Part Tree & Floating Part Inspector --------- */
@@ -356,14 +435,18 @@ class AppController {
         statusClass = 'has-stl';
       }
 
+      const isVis = this.robot.isPartVisible(i);
       const item = document.createElement('div');
       item.className = `part-tree-item ${isSelected ? 'selected' : ''}`;
       item.innerHTML = `
-        <div class="part-tree-info">
-          <span class="part-tree-name" style="${isDeleted ? 'color: var(--text-dim);' : ''}">${off.name || 'Part ' + i}</span>
-          <span class="part-tree-stl ${statusClass}">
-            ${statusText}
-          </span>
+        <div style="display:flex;align-items:center;gap:6px;overflow:hidden;flex:1;">
+          <button type="button" class="btn part-eye-btn ${isVis ? '' : 'hidden-part'}" title="${isVis ? 'Ẩn Part này' : 'Hiện Part này'}">${isVis ? '👁' : '🚫'}</button>
+          <div class="part-tree-info">
+            <span class="part-tree-name" style="${isDeleted ? 'color: var(--text-dim);' : ''}">${off.name || 'Part ' + i}</span>
+            <span class="part-tree-stl ${statusClass}">
+              ${statusText}
+            </span>
+          </div>
         </div>
         <div style="display: flex; gap: 4px; align-items: center;">
           <button class="btn btn-part-import" style="padding: 3px 6px; font-size: 10px;" title="Chọn file .stl gắn vào Part này">
@@ -381,6 +464,15 @@ class AppController {
         if (e.target.tagName === 'BUTTON') return;
         this.selectRobotPart(i);
       };
+
+      const btnEye = item.querySelector('.part-eye-btn');
+      if (btnEye) {
+        btnEye.onclick = (e) => {
+          e.stopPropagation();
+          this.robot.setPartVisible(i, !this.robot.isPartVisible(i));
+          this.renderPartTreeList();
+        };
+      }
 
       const btnImport = item.querySelector('.btn-part-import');
       if (btnImport) {
@@ -459,7 +551,6 @@ class AppController {
     document.getElementById('insp-rot-x').value = deg(obj.mesh.rotation.x);
     document.getElementById('insp-rot-y').value = deg(-obj.mesh.rotation.z);
     document.getElementById('insp-rot-z').value = deg(obj.mesh.rotation.y);
-    document.getElementById('insp-scale').value = r2(obj.mesh.scale.x);
     const sxEl = document.getElementById('insp-scale-x');
     const syEl = document.getElementById('insp-scale-y');
     const szEl = document.getElementById('insp-scale-z');
@@ -469,6 +560,17 @@ class AppController {
 
     const defSizeSec = document.getElementById('insp-default-size-section');
     if (defSizeSec) defSizeSec.style.display = 'none';
+    const frameWrap = document.getElementById('insp-frame-switch-wrap');
+    if (frameWrap) frameWrap.style.display = 'none';
+    const altReadout = document.getElementById('insp-alt-frame-readout');
+    if (altReadout) altReadout.style.display = 'none';
+    const posLabel = document.getElementById('insp-pos-label');
+    if (posLabel) posLabel.innerText = 'Vị trí theo Gốc Ref (0, 0, 0)';
+    const opSlider = document.getElementById('insp-part-opacity');
+    const opLbl = document.getElementById('insp-part-opacity-lbl');
+    const wcOp = Math.round(((obj.mesh.material?.opacity ?? 1.0)) * 100);
+    if (opSlider) opSlider.value = wcOp;
+    if (opLbl) opLbl.innerText = `${wcOp}%`;
     const wcScaleRow = document.getElementById('insp-workcell-scale-row');
     if (wcScaleRow) wcScaleRow.style.display = 'block';
     const cadOptRow = document.getElementById('insp-cad-options-row');
@@ -479,6 +581,29 @@ class AppController {
     if (rotAxisRow) rotAxisRow.style.display = 'none';
 
     this.renderPartTreeList();
+  }
+
+  _updateAltFrameReadout() {
+    const el = document.getElementById('insp-alt-frame-readout');
+    if (!el) return;
+    if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) {
+      el.style.display = 'none';
+      return;
+    }
+    const i = this.selectedPartIndex;
+    const effectiveMode = (i === 0) ? 'ref' : this.inspFrameMode;
+    if (effectiveMode === 'ref') {
+      if (i === 0) {
+        el.innerHTML = '<span>Gốc đế:</span> <span>Part gốc (Base)</span>';
+      } else {
+        const rel = this.robot.getPartParentRefPose(i);
+        el.innerHTML = `<span>Δ so với J${i - 1}:</span> <span>(${rel.x}, ${rel.y}, ${rel.z}) mm</span>`;
+      }
+    } else {
+      const abs = this.robot.getPartTrueWorldPose(i);
+      el.innerHTML = `<span>Gốc Ref (0,0,0):</span> <span>(${abs.x}, ${abs.y}, ${abs.z}) mm</span>`;
+    }
+    el.style.display = 'flex';
   }
 
   deselectPart() {
@@ -523,23 +648,57 @@ class AppController {
       if (boundsLabel) boundsLabel.innerText = '';
     }
 
-    // Luôn lấy TỌA ĐỘ THỰC (X, Y, Z, Rx, Ry, Rz) tính trực tiếp từ Gốc Cố Định (0,0,0)!
-    const truePose = this.robot.getPartTrueWorldPose(linkIndex);
-    document.getElementById('insp-pos-x').value = truePose.x;
-    document.getElementById('insp-pos-y').value = truePose.y;
-    document.getElementById('insp-pos-z').value = truePose.z;
-    document.getElementById('insp-rot-x').value = truePose.rx;
-    document.getElementById('insp-rot-y').value = truePose.ry;
-    document.getElementById('insp-rot-z').value = truePose.rz;
-    document.getElementById('insp-scale').value = truePose.scale;
+    // Option 1: hiển thị theo Gốc Ref (0,0,0) hoặc Theo J trước (relative to linkIndex-1)
+    const frameWrap = document.getElementById('insp-frame-switch-wrap');
+    if (frameWrap) frameWrap.style.display = 'block';
+    const cascadeWrap = document.getElementById('insp-cascade-wrap');
+    if (cascadeWrap) cascadeWrap.style.display = (linkIndex < 6) ? 'flex' : 'none';
+    const btnRef = document.getElementById('btn-insp-frame-ref');
+    const btnParent = document.getElementById('btn-insp-frame-parent');
+    const effectiveMode = (linkIndex === 0) ? 'ref' : this.inspFrameMode;
+    if (btnRef) btnRef.classList.toggle('active', effectiveMode === 'ref');
+    if (btnParent) {
+      btnParent.classList.toggle('active', effectiveMode === 'parent');
+      btnParent.disabled = (linkIndex === 0);
+    }
+    const posLabel = document.getElementById('insp-pos-label');
+    if (posLabel) {
+      posLabel.innerText = effectiveMode === 'parent'
+        ? `Vị trí tương đối so với Part ${linkIndex - 1} (J trước)`
+        : 'Vị trí theo Gốc Ref (0, 0, 0)';
+    }
 
+    const truePose = this.robot.getPartTrueWorldPose(linkIndex);
+    const displayPose = effectiveMode === 'parent' ? this.robot.getPartParentRefPose(linkIndex) : truePose;
+    const r2 = (v) => Math.round((v ?? 1) * 100) / 100;
+    document.getElementById('insp-pos-x').value = displayPose.x;
+    document.getElementById('insp-pos-y').value = displayPose.y;
+    document.getElementById('insp-pos-z').value = displayPose.z;
+    document.getElementById('insp-rot-x').value = displayPose.rx;
+    document.getElementById('insp-rot-y').value = displayPose.ry;
+    document.getElementById('insp-rot-z').value = displayPose.rz;
+    const sxyz = truePose.scale_xyz || [truePose.scale || 1, truePose.scale || 1, truePose.scale || 1];
+    const sxEl = document.getElementById('insp-scale-x');
+    const syEl = document.getElementById('insp-scale-y');
+    const szEl = document.getElementById('insp-scale-z');
+    if (sxEl) sxEl.value = r2(sxyz[0]);
+    if (syEl) syEl.value = r2(sxyz[1]);
+    if (szEl) szEl.value = r2(sxyz[2]);
+    const opSlider = document.getElementById('insp-part-opacity');
+    const opLbl = document.getElementById('insp-part-opacity-lbl');
+    const partOpPct = Math.round((this.robot.partOpacities[linkIndex] ?? 1.0) * 100);
+    if (opSlider) opSlider.value = partOpPct;
+    if (opLbl) opLbl.innerText = `${partOpPct}%`;
+    this._updateAltFrameReadout();
+
+    const hasSTL = !!off.stl_file && !off.deleted;
     const wcScaleRow = document.getElementById('insp-workcell-scale-row');
-    if (wcScaleRow) wcScaleRow.style.display = 'none';
+    if (wcScaleRow) wcScaleRow.style.display = 'block';
     const cadOptRow = document.getElementById('insp-cad-options-row');
-    if (cadOptRow) cadOptRow.style.display = 'flex';
+    if (cadOptRow) cadOptRow.style.display = hasSTL ? 'flex' : 'none';
     const defSizeSec = document.getElementById('insp-default-size-section');
     if (defSizeSec) {
-      const showDefaultSize = !off.stl_file && !off.deleted;
+      const showDefaultSize = !hasSTL && !off.deleted;
       defSizeSec.style.display = showDefaultSize ? 'block' : 'none';
       if (showDefaultSize) {
         const spec = this.robot.getDefaultBlockSpec(linkIndex);
@@ -554,7 +713,10 @@ class AppController {
       }
     }
     const pivotSec = document.getElementById('insp-pivot-section');
-    if (pivotSec) pivotSec.style.display = 'block';
+    if (pivotSec) {
+      pivotSec.style.display = hasSTL ? 'block' : 'none';
+      pivotSec.open = false;
+    }
     document.getElementById('insp-pivot-x').value = truePose.pivot_dx ?? 0;
     document.getElementById('insp-pivot-y').value = truePose.pivot_dy ?? 0;
     document.getElementById('insp-pivot-z').value = truePose.pivot_dz ?? 0;
@@ -586,6 +748,47 @@ class AppController {
   setupPartInspectorEvents() {
     document.getElementById('btn-close-inspector').onclick = () => this.deselectPart();
 
+    const btnFrameRef = document.getElementById('btn-insp-frame-ref');
+    const btnFrameParent = document.getElementById('btn-insp-frame-parent');
+    if (btnFrameRef) {
+      btnFrameRef.onclick = () => {
+        this.inspFrameMode = 'ref';
+        if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
+          this.populateInspectorForPart(this.selectedPartIndex);
+        }
+      };
+    }
+    if (btnFrameParent) {
+      btnFrameParent.onclick = () => {
+        if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex > 0) {
+          this.inspFrameMode = 'parent';
+          this.populateInspectorForPart(this.selectedPartIndex);
+        }
+      };
+    }
+
+    const opSlider = document.getElementById('insp-part-opacity');
+    const opLbl = document.getElementById('insp-part-opacity-lbl');
+    if (opSlider) {
+      opSlider.addEventListener('input', (e) => {
+        const pct = parseFloat(e.target.value) || 100;
+        const op = Math.max(0.05, Math.min(1.0, pct / 100));
+        if (opLbl) opLbl.innerText = `${Math.round(pct)}%`;
+        if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
+          this.robot.setPartOpacity(this.selectedPartIndex, op);
+        } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
+          const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
+          const mat = obj?.mesh?.material;
+          if (mat) {
+            mat.opacity = op;
+            mat.transparent = op < 0.999;
+            mat.depthWrite = op >= 0.999;
+            mat.needsUpdate = true;
+          }
+        }
+      });
+    }
+
     document.getElementById('btn-insp-import-stl').onclick = () => {
       if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
         this.stlManager.promptImportSTLForPart(this.selectedPartIndex);
@@ -608,15 +811,36 @@ class AppController {
       const rx = parseFloat(document.getElementById('insp-rot-x').value) || 0;
       const ry = parseFloat(document.getElementById('insp-rot-y').value) || 0;
       const rz = parseFloat(document.getElementById('insp-rot-z').value) || 0;
-      const sc = parseFloat(document.getElementById('insp-scale').value) || 1.0;
+      const sx = Math.max(0.05, parseFloat(document.getElementById('insp-scale-x')?.value) || 1.0);
+      const sy = Math.max(0.05, parseFloat(document.getElementById('insp-scale-y')?.value) || 1.0);
+      const sz = Math.max(0.05, parseFloat(document.getElementById('insp-scale-z')?.value) || 1.0);
 
       if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
         const i = this.selectedPartIndex;
+        const prev = this.robot.getPartTrueWorldPose(i);
+        let targetX = px, targetY = py, targetZ = pz, targetRx = rx, targetRy = ry, targetRz = rz;
+        if (this.inspFrameMode === 'parent' && i > 0) {
+          const parent = this.robot.getPartTrueWorldPose(i - 1);
+          targetX = parent.x + px;
+          targetY = parent.y + py;
+          targetZ = parent.z + pz;
+          targetRx = parent.rx + rx;
+          targetRy = parent.ry + ry;
+          targetRz = parent.rz + rz;
+        }
+        const dx = targetX - prev.x;
+        const dy = targetY - prev.y;
+        const dz = targetZ - prev.z;
         this.robot.setPartTrueWorldPose(i, {
-          x: px, y: py, z: pz,
-          rx: rx, ry: ry, rz: rz,
-          scale: sc
+          x: targetX, y: targetY, z: targetZ,
+          rx: targetRx, ry: targetRy, rz: targetRz,
+          scale: sx,
+          scale_xyz: [sx, sy, sz]
         });
+        const cascadeChk = document.getElementById('chk-insp-cascade-children');
+        if (cascadeChk?.checked && i < 6) {
+          this.robot.cascadeChildrenByDelta(i, dx, dy, dz);
+        }
         this.robot.setPartPivotOffset(i, {
           pivot_dx: parseFloat(document.getElementById('insp-pivot-x')?.value) || 0,
           pivot_dy: parseFloat(document.getElementById('insp-pivot-y')?.value) || 0,
@@ -625,13 +849,11 @@ class AppController {
           pivot_ry: parseFloat(document.getElementById('insp-pivot-ry')?.value) || 0,
           pivot_rz: parseFloat(document.getElementById('insp-pivot-rz')?.value) || 0
         });
+        this._updateAltFrameReadout();
       } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
         const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
         if (obj && obj.mesh) {
           const r = (d) => THREE.MathUtils.degToRad(d);
-          const sx = Math.max(0.05, parseFloat(document.getElementById('insp-scale-x')?.value) || sc);
-          const sy = Math.max(0.05, parseFloat(document.getElementById('insp-scale-y')?.value) || sc);
-          const sz = Math.max(0.05, parseFloat(document.getElementById('insp-scale-z')?.value) || sc);
           obj.mesh.position.set(px, pz, -py);
           obj.mesh.rotation.set(r(rx), r(rz), r(-ry));
           // Robotics [Sx, Sy, Sz] -> Three.js [X, Y_up, Z] = [sx, sz, sy]
@@ -643,7 +865,7 @@ class AppController {
 
     [
       'insp-pos-x', 'insp-pos-y', 'insp-pos-z', 'insp-rot-x', 'insp-rot-y', 'insp-rot-z',
-      'insp-scale', 'insp-scale-x', 'insp-scale-y', 'insp-scale-z',
+      'insp-scale-x', 'insp-scale-y', 'insp-scale-z',
       'insp-pivot-x', 'insp-pivot-y', 'insp-pivot-z', 'insp-pivot-rx', 'insp-pivot-ry', 'insp-pivot-rz'
     ].forEach(id => {
       const el = document.getElementById(id);
@@ -940,6 +1162,7 @@ class AppController {
       tbody.appendChild(tr);
 
       tr.querySelectorAll('input, select').forEach(inp => {
+        inp.addEventListener('focus', () => this.pushUndoState());
         inp.addEventListener('input', () => {
           if (inp.tagName !== 'SELECT') {
             this.robot.dhTable[i].jx = 0;
@@ -992,7 +1215,7 @@ class AppController {
 
   async applyDHFromTableUI(saveToDisk = true) {
     const newDh = this.collectDHFromTableUI();
-    this.robot.updateDHTable(newDh);
+    this.robot.updateDHTableAndSyncParts(newDh);
     this.updateDHReachSummary();
     this.setupFKSliders();
     this.syncFromJoints(this.robot.joints);
@@ -1061,10 +1284,11 @@ class AppController {
     if (btnResetDh) {
       btnResetDh.onclick = async () => {
         if (!confirm('Khôi phục bảng DH về thông số chuẩn của LAKRobo6?')) return;
+        this.pushUndoState();
         const res = await fetch('/api/dh_reset', { method: 'POST' });
         const data = await res.json();
         if (data.success) {
-          this.robot.updateDHTable(data.dh_table);
+          this.robot.updateDHTableAndSyncParts(data.dh_table);
           this.renderDHEditorTable();
           this.setupFKSliders();
           this.syncFromJoints(this.robot.joints);
@@ -1140,8 +1364,10 @@ class AppController {
         }
       };
 
+      slider.addEventListener('pointerdown', () => this.pushUndoState());
       slider.addEventListener('input', (e) => updateJoint(e.target.value, true));
       slider.addEventListener('change', (e) => updateJoint(e.target.value, false));
+      num.addEventListener('focus', () => this.pushUndoState());
       num.addEventListener('change', (e) => updateJoint(e.target.value, false));
       num.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -1150,24 +1376,22 @@ class AppController {
         }
       });
       if (btnDec) {
-        btnDec.onclick = () => updateJoint((this.robot.joints[i] || 0) - this.fkStepSize, false);
+        btnDec.onclick = () => {
+          this.pushUndoState();
+          updateJoint((this.robot.joints[i] || 0) - this.fkStepSize, false);
+        };
       }
       if (btnInc) {
-        btnInc.onclick = () => updateJoint((this.robot.joints[i] || 0) + this.fkStepSize, false);
+        btnInc.onclick = () => {
+          this.pushUndoState();
+          updateJoint((this.robot.joints[i] || 0) + this.fkStepSize, false);
+        };
       }
     }
 
     applyStepToInputs(this.fkStepSize);
 
-    try {
-      const motorCfg = window.serialUI?.getMotorSettings?.();
-      const savedSimHome = (Array.isArray(motorCfg?.sim_home_offset) && motorCfg.sim_home_offset.length >= 6)
-        ? motorCfg.sim_home_offset
-        : null;
-      if (savedSimHome) {
-        this.robot.setSimHomeOffsets(savedSimHome);
-      }
-    } catch (_) { }
+    // Do NOT overwrite per-model simHomeOffsets here — applyLoadedProfileToScene manages it.
 
     document.getElementById('btn-home-robot').onclick = () => {
       const chkSyncHw = document.getElementById('chk-sync-hw-jog');
@@ -1176,9 +1400,11 @@ class AppController {
           alert('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi về Home.');
           return;
         }
+        this.pushUndoState();
         this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
         window.serialUI.homeRobot();
       } else {
+        this.pushUndoState();
         this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
       }
     };
@@ -1186,6 +1412,7 @@ class AppController {
 
   setupIKInputs() {
     document.getElementById('btn-solve-ik').onclick = () => {
+      this.pushUndoState();
       const x = parseFloat(document.getElementById('ik-x').value) || 0;
       const y = parseFloat(document.getElementById('ik-y').value) || 0;
       const z = parseFloat(document.getElementById('ik-z').value) || 0;
@@ -1210,6 +1437,7 @@ class AppController {
 
   setupTCPControls() {
     document.getElementById('btn-apply-tcp').onclick = async () => {
+      this.pushUndoState();
       const offset = {
         x: parseFloat(document.getElementById('tcp-off-x').value) || 0,
         y: parseFloat(document.getElementById('tcp-off-y').value) || 0,
@@ -1261,12 +1489,129 @@ class AppController {
     document.getElementById('btn-cam-front').onclick = () => this.viewport.setCameraView('front');
     const btnRight = document.getElementById('btn-cam-right');
     if (btnRight) btnRight.onclick = () => this.viewport.setCameraView('right');
+    const btnBack = document.getElementById('btn-cam-back');
+    if (btnBack) btnBack.onclick = () => this.viewport.setCameraView('back');
+    const btnLeft = document.getElementById('btn-cam-left');
+    if (btnLeft) btnLeft.onclick = () => this.viewport.setCameraView('left');
+    const btnBottom = document.getElementById('btn-cam-bottom');
+    if (btnBottom) btnBottom.onclick = () => this.viewport.setCameraView('bottom');
 
-    // Measure Tool UI
+    // Viewport popovers (More views & Display/Transparency)
+    const popWraps = Array.from(document.querySelectorAll('.vp-popover-wrap'));
+    const closeVpPopovers = () => popWraps.forEach(p => p.classList.remove('open'));
+    const wireVpPopover = (wrapId, triggerId) => {
+      const wrap = document.getElementById(wrapId);
+      const trigger = document.getElementById(triggerId);
+      if (!wrap || !trigger) return;
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const wasOpen = wrap.classList.contains('open');
+        closeVpPopovers();
+        if (!wasOpen) wrap.classList.add('open');
+      });
+    };
+    wireVpPopover('vp-views-popover', 'btn-views-more');
+    wireVpPopover('vp-display-popover', 'btn-display-menu');
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.vp-popover-wrap')) closeVpPopovers();
+    });
+    ['btn-cam-back', 'btn-cam-left', 'btn-cam-bottom'].forEach(id => {
+      document.getElementById(id)?.addEventListener('click', closeVpPopovers);
+    });
+
+    // Fit View (F)
+    const btnFit = document.getElementById('btn-cam-fit');
+    if (btnFit) {
+      btnFit.onclick = () => {
+        let targetObj = this.robot.root;
+        if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
+          targetObj = this.robot.meshHolders[this.selectedPartIndex] || this.robot.root;
+        } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
+          targetObj = this.stlManager.workcellObjects[this.selectedPartIndex]?.mesh || this.robot.root;
+        }
+        this.viewport.fitViewToObject(targetObj);
+      };
+    }
+
+    // Perspective / Orthographic toggle
+    const btnProj = document.getElementById('btn-cam-proj');
+    if (btnProj) {
+      btnProj.onclick = () => {
+        const nextMode = (this.viewport.projectionMode === 'persp') ? 'ortho' : 'persp';
+        this.viewport.setProjectionMode(nextMode);
+        btnProj.innerText = nextMode === 'ortho' ? 'Ortho' : 'Persp';
+        btnProj.classList.toggle('active', nextMode === 'ortho');
+      };
+    }
+
+    // Render Mode & Transparency controls
+    const btnShaded = document.getElementById('btn-render-shaded');
+    const btnXray = document.getElementById('btn-render-xray');
+    const btnWire = document.getElementById('btn-render-wire');
+    const setViewportRenderMode = (mode) => {
+      this.robot.setRenderMode(mode);
+      btnShaded?.classList.toggle('active', mode === 'shaded');
+      btnXray?.classList.toggle('active', mode === 'xray');
+      btnWire?.classList.toggle('active', mode === 'wireframe');
+    };
+    this._setViewportRenderMode = setViewportRenderMode;
+    if (btnShaded) btnShaded.onclick = () => setViewportRenderMode('shaded');
+    if (btnXray) btnXray.onclick = () => setViewportRenderMode('xray');
+    if (btnWire) btnWire.onclick = () => setViewportRenderMode('wireframe');
+
+    const sliderGlobalOp = document.getElementById('slider-global-opacity');
+    const lblGlobalOp = document.getElementById('lbl-global-opacity');
+    if (sliderGlobalOp) {
+      sliderGlobalOp.addEventListener('input', (e) => {
+        const pct = parseFloat(e.target.value) || 100;
+        if (lblGlobalOp) lblGlobalOp.innerText = `${Math.round(pct)}%`;
+        this.robot.setGlobalOpacity(pct / 100);
+      });
+    }
+    const chkGrid = document.getElementById('chk-show-grid');
+    if (chkGrid) chkGrid.onchange = (e) => this.viewport.setGridVisible(e.target.checked);
+    const chkOrigin = document.getElementById('chk-show-origin');
+    if (chkOrigin) chkOrigin.onchange = (e) => this.viewport.setOriginVisible(e.target.checked);
+
+    // CAD Measure Tool UI (Auto / Point / Edge / Face + Per-Item Delete List)
     const btnMeasure = document.getElementById('btn-measure-tool');
     const measureBox = document.getElementById('measure-readout');
     const measureText = document.getElementById('measure-result-text');
     const btnMeasureClear = document.getElementById('btn-measure-clear');
+    const btnMeasureClose = document.getElementById('btn-measure-close');
+    const chkMeasureSnap = document.getElementById('chk-measure-snap');
+    const hoverInfo = document.getElementById('measure-hover-info');
+    const pendingBox = document.getElementById('measure-pending-box');
+    const pendingText = document.getElementById('measure-pending-text');
+    const btnSaveSingle = document.getElementById('btn-measure-save-single');
+    const btnCancelPending = document.getElementById('btn-measure-cancel-pending');
+    const measureList = document.getElementById('measure-list');
+    const measureCountLbl = document.getElementById('measure-count-lbl');
+
+    const modeBtns = {
+      auto: document.getElementById('btn-meas-mode-auto'),
+      point: document.getElementById('btn-meas-mode-point'),
+      edge: document.getElementById('btn-meas-mode-edge'),
+      face: document.getElementById('btn-meas-mode-face')
+    };
+
+    Object.entries(modeBtns).forEach(([mode, btn]) => {
+      if (!btn) return;
+      btn.onclick = () => {
+        this.viewport.setMeasurePickMode(mode);
+        Object.entries(modeBtns).forEach(([k, b]) => b && b.classList.toggle('active', k === mode));
+      };
+    });
+
+    if (chkMeasureSnap) {
+      chkMeasureSnap.onchange = (e) => this.viewport.setMeasureSnap(e.target.checked);
+    }
+
+    const closeMeasurePanel = () => {
+      this.viewport.setMeasureMode(false);
+      btnMeasure?.classList.remove('active');
+      if (measureBox) measureBox.style.display = 'none';
+    };
 
     if (btnMeasure && measureBox) {
       btnMeasure.onclick = () => {
@@ -1274,30 +1619,122 @@ class AppController {
         this.viewport.setMeasureMode(nextState);
         btnMeasure.classList.toggle('active', nextState);
         measureBox.style.display = nextState ? 'block' : 'none';
-        if (nextState) {
-          measureText.innerHTML = 'Hãy click điểm thứ 1 trên bề mặt mô hình 3D...';
+        if (nextState && measureText) {
+          measureText.innerHTML = 'Chọn Điểm, Cạnh hoặc Mặt đầu tiên...';
         }
       };
     }
 
+    if (btnMeasureClose) btnMeasureClose.onclick = closeMeasurePanel;
+
     if (btnMeasureClear) {
       btnMeasureClear.onclick = () => {
         this.viewport.clearMeasurePoints();
-        if (measureText) measureText.innerHTML = 'Đã xóa. Click điểm thứ 1 để đo mới...';
+        if (measureText) measureText.innerHTML = 'Đã xóa hết. Chọn đối tượng đầu tiên để đo mới...';
       };
     }
+
+    if (btnSaveSingle) {
+      btnSaveSingle.onclick = () => this.viewport.savePendingEntityMeasure();
+    }
+
+    if (btnCancelPending) {
+      btnCancelPending.onclick = () => this.viewport.cancelPendingMeasure();
+    }
+
+    const describeEntity = (ent) => {
+      if (!ent) return 'Rê chuột lên mô hình...';
+      if (ent.kind === 'point') {
+        return ent.snapped ? 'Đỉnh (Snap)' : 'Điểm bề mặt';
+      }
+      if (ent.kind === 'edge') {
+        return `Cạnh: ${ent.length.toFixed(1)} mm`;
+      }
+      if (ent.kind === 'face') {
+        return `${ent.isCurved ? 'Mặt cong' : 'Mặt phẳng'}: ${ent.area.toFixed(1)} mm²`;
+      }
+      return '';
+    };
+
+    this.viewport.onMeasureHover = (ent) => {
+      if (!hoverInfo) return;
+      hoverInfo.textContent = describeEntity(ent);
+    };
+
+    const renderMeasureState = (state) => {
+      if (!state) return;
+      if (measureCountLbl) measureCountLbl.textContent = String(state.measures.length);
+
+      // Pending entity box (1st selection)
+      if (pendingBox && pendingText) {
+        const p = state.pending;
+        if (!p) {
+          pendingBox.style.display = 'none';
+          if (btnSaveSingle) btnSaveSingle.style.display = 'none';
+        } else {
+          pendingBox.style.display = 'block';
+          if (p.kind === 'point') {
+            pendingText.innerHTML = `Đã chọn <b>${p.snapped ? 'Đỉnh (Snap)' : 'Điểm'}</b> — chọn tiếp Điểm, Cạnh hoặc Mặt thứ 2.`;
+            if (btnSaveSingle) btnSaveSingle.style.display = 'none';
+          } else if (p.kind === 'edge') {
+            pendingText.innerHTML = `Đã chọn <b>Cạnh</b> (dài <b style="color:#38bdf8;">${p.length.toFixed(2)} mm</b>) — chọn đối tượng 2 để đo khoảng cách/góc, hoặc lưu chiều dài cạnh.`;
+            if (btnSaveSingle) {
+              btnSaveSingle.textContent = '+ Lưu dài cạnh';
+              btnSaveSingle.style.display = 'inline-flex';
+            }
+          } else if (p.kind === 'face') {
+            pendingText.innerHTML = `Đã chọn <b>${p.isCurved ? 'Mặt cong' : 'Mặt phẳng'}</b> (S=<b style="color:#4ade80;">${p.area.toFixed(1)} mm²</b>) — chọn đối tượng 2 để đo ⊥/góc, hoặc lưu diện tích.`;
+            if (btnSaveSingle) {
+              btnSaveSingle.textContent = '+ Lưu diện tích';
+              btnSaveSingle.style.display = 'inline-flex';
+            }
+          }
+        }
+      }
+
+      // Saved measurements list with individual Delete buttons
+      if (measureList) {
+        if (state.measures.length === 0) {
+          measureList.innerHTML = '<div class="measure-empty">Chưa có số đo nào.</div>';
+        } else {
+          measureList.innerHTML = '';
+          state.measures.slice().reverse().forEach((m) => {
+            const row = document.createElement('div');
+            row.className = 'measure-item';
+            row.innerHTML = `
+              <div class="measure-item-meta">
+                <div class="measure-item-top">
+                  <span style="font-size:10px;color:var(--text-dim);font-family:var(--font-mono);">#${m.id}</span>
+                  <span class="measure-badge">${m.typeLabel}</span>
+                  <span class="measure-value">${m.valueText}</span>
+                </div>
+                <div class="measure-detail">${m.detailText || ''}</div>
+              </div>
+              <button type="button" class="measure-del-btn" title="Xóa số đo #${m.id}">✕</button>
+            `;
+            row.addEventListener('mouseenter', () => this.viewport.highlightMeasure(m.id, true));
+            row.addEventListener('mouseleave', () => this.viewport.highlightMeasure(m.id, false));
+            const delBtn = row.querySelector('.measure-del-btn');
+            if (delBtn) {
+              delBtn.onclick = (e) => {
+                e.stopPropagation();
+                this.viewport.deleteMeasure(m.id);
+              };
+            }
+            measureList.appendChild(row);
+          });
+        }
+      }
+    };
+
+    this.viewport.onMeasureStateChange = renderMeasureState;
 
     this.viewport.onMeasureUpdate = (info) => {
       if (!measureText) return;
       if (!info) {
-        measureText.innerHTML = 'Hãy click điểm thứ 1 trên bề mặt mô hình 3D...';
-      } else if (!info.p2) {
-        measureText.innerHTML = `Điểm 1: (${info.p1.x.toFixed(1)}, ${info.p1.y.toFixed(1)}, ${info.p1.z.toFixed(1)}) mm<br><span style="color:#ffeb3b;">👉 Click tiếp điểm thứ 2 để đo...</span>`;
+        measureText.innerHTML = 'Chọn Điểm, Cạnh hoặc Mặt đầu tiên...';
       } else {
-        measureText.innerHTML = `
-          <div style="font-size:13px; font-weight:700; color:#00e676; margin-bottom:2px;">📏 Khoảng cách: ${info.distance} mm</div>
-          <div>ΔX: <b style="color:#ff5252;">${info.dx}</b> mm | ΔY: <b style="color:#69f0ae;">${info.dy}</b> mm | ΔZ: <b style="color:#40c4ff;">${info.dz}</b> mm</div>
-        `;
+        measureText.innerHTML = `Vừa đo: <b style="color:#4ade80;">${info.valueText}</b> <span style="color:var(--text-dim);">(${info.typeLabel})</span>`;
       }
     };
   }
@@ -1328,16 +1765,33 @@ class AppController {
   }
 
   onGizmoManipulated(targetObject) {
-    // If a Robot Part is selected and dragged with the 3D Gizmo, update its X,Y,Z,Rx,Ry,Rz inputs live!
+    // If a Robot Part is selected and dragged with the 3D Gizmo, update its X,Y,Z,Rx,Ry,Rz & Sx,Sy,Sz inputs live!
     if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
-      const updated = this.robot.readBackOffsetFromHolder(this.selectedPartIndex);
+      const i = this.selectedPartIndex;
+      const prev = this.robot.getPartTrueWorldPose(i);
+      const updated = this.robot.readBackOffsetFromHolder(i);
       if (updated) {
-        document.getElementById('insp-pos-x').value = updated.x ?? updated.dx;
-        document.getElementById('insp-pos-y').value = updated.y ?? updated.dy;
-        document.getElementById('insp-pos-z').value = updated.z ?? updated.dz;
-        document.getElementById('insp-rot-x').value = updated.rx;
-        document.getElementById('insp-rot-y').value = updated.ry;
-        document.getElementById('insp-rot-z').value = updated.rz;
+        const cascadeChk = document.getElementById('chk-insp-cascade-children');
+        if (cascadeChk?.checked && i < 6) {
+          this.robot.cascadeChildrenByDelta(i, (updated.x ?? 0) - prev.x, (updated.y ?? 0) - prev.y, (updated.z ?? 0) - prev.z);
+        }
+        const effectiveMode = (i === 0) ? 'ref' : this.inspFrameMode;
+        const shown = (effectiveMode === 'parent') ? this.robot.getPartParentRefPose(i) : updated;
+        document.getElementById('insp-pos-x').value = shown.x ?? shown.dx;
+        document.getElementById('insp-pos-y').value = shown.y ?? shown.dy;
+        document.getElementById('insp-pos-z').value = shown.z ?? shown.dz;
+        document.getElementById('insp-rot-x').value = shown.rx;
+        document.getElementById('insp-rot-y').value = shown.ry;
+        document.getElementById('insp-rot-z').value = shown.rz;
+        if (Array.isArray(updated.scale_xyz)) {
+          const sxEl = document.getElementById('insp-scale-x');
+          const syEl = document.getElementById('insp-scale-y');
+          const szEl = document.getElementById('insp-scale-z');
+          if (sxEl) sxEl.value = updated.scale_xyz[0];
+          if (syEl) syEl.value = updated.scale_xyz[1];
+          if (szEl) szEl.value = updated.scale_xyz[2];
+        }
+        this._updateAltFrameReadout();
       }
       return;
     }

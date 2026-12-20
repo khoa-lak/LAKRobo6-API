@@ -188,6 +188,15 @@ def set_link_offsets(new_offsets: list[dict]) -> list[dict]:
             "pivot_ry": float(row.get("pivot_ry", 0.0)),
             "pivot_rz": float(row.get("pivot_rz", 0.0)),
             "scale": max(1e-4, float(row.get("scale", 1.0))),
+            "scale_xyz": (
+                [
+                    max(0.05, float(row["scale_xyz"][0])),
+                    max(0.05, float(row["scale_xyz"][1])),
+                    max(0.05, float(row["scale_xyz"][2])),
+                ]
+                if isinstance(row.get("scale_xyz"), list) and len(row["scale_xyz"]) >= 3
+                else CURRENT_LINK_OFFSETS[i].get("scale_xyz")
+            ),
             "coord_mode": str(row.get("coord_mode", CURRENT_LINK_OFFSETS[i].get("coord_mode", "dh_joint"))),
             "align_mode": str(row.get("align_mode", CURRENT_LINK_OFFSETS[i].get("align_mode", "cad"))),
             "stl_up_axis": str(row.get("stl_up_axis", CURRENT_LINK_OFFSETS[i].get("stl_up_axis", "z"))),

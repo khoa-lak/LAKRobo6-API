@@ -90,6 +90,8 @@ class STLManager {
         this.robot.linkOffsets[linkIndex].pivot_rx = 0;
         this.robot.linkOffsets[linkIndex].pivot_ry = 0;
         this.robot.linkOffsets[linkIndex].pivot_rz = 0;
+        this.robot.linkOffsets[linkIndex].scale = 1.0;
+        this.robot.linkOffsets[linkIndex].scale_xyz = null;
       }
       this.robot.replaceLinkMesh(linkIndex, geom, file.name);
 
@@ -139,6 +141,7 @@ class STLManager {
     const zeroSimHome = [0, 0, 0, 0, 0, 0];
 
     // Reset simHomeOffsets to ZERO for this new prototype so the arm stands straight & clean!
+    this.robot.hasCustomSimHome = true;
     this.robot.setSimHomeOffsets(zeroSimHome);
     this.robot.updateDHTable(freshDH);
     this.robot.setTCPOffset(freshTCP);
@@ -288,8 +291,10 @@ class STLManager {
     this.robot.resetToDefaultMeshes();
 
     if (profile.has_custom_sim_home && Array.isArray(profile.sim_home_offsets)) {
+      this.robot.hasCustomSimHome = true;
       this.robot.setSimHomeOffsets(profile.sim_home_offsets);
     } else if (Array.isArray(window.serialUI?.getMotorSettings?.()?.sim_home_offset)) {
+      this.robot.hasCustomSimHome = false;
       this.robot.setSimHomeOffsets(window.serialUI.getMotorSettings().sim_home_offset);
     }
     if (profile.dh_table && profile.dh_table.length === 6) {
