@@ -17,6 +17,11 @@ class AppController {
     window.app = this;
 
     this.activeWorkspace = 'ws-assembly';
+    this.operationMode = 'sim'; // 'sim' (safe default) | 'live' (hardware unlocked)
+    this.rightPanelPinned = false;
+    this.zenMode = false;
+    this.cartStepMm = 10;
+    this.cartStepDeg = 5;
     this.selectedTargetType = null; // 'robot_link' | 'workcell' | null
     this.selectedPartIndex = -1;
     this.inspFrameMode = 'ref'; // 'ref' (0,0,0) | 'parent' (Theo J trước)
@@ -58,6 +63,9 @@ class AppController {
     this.setupViewportTools();
     this.setupObstacleQuickButtons();
     this.setupLiveHardwareToggle();
+    this.setupRobotArchitectureBar();
+    this.setupCartesianJogControls();
+    this.setupStudioLayoutAndFloatingTools();
 
     this.renderPartTreeList();
     this.renderDHEditorTable();
@@ -103,59 +111,79 @@ class AppController {
     });
   }
 
+  setDHPanelVisible(visible) {
+    const panel = document.getElementById('dh-floating-panel');
+    const btnToggle = document.getElementById('btn-toggle-dh-panel');
+    const chkDhAxes = document.getElementById('chk-show-dh-axes');
+    if (!panel) return;
+    const show = !!visible;
+    panel.style.display = show ? 'block' : 'none';
+    if (btnToggle) {
+      btnToggle.classList.toggle('active', show);
+      btnToggle.innerHTML = show ? '📐 Ẩn Bảng DH' : '📐 Bảng DH &amp; TCP';
+    }
+    if (!show) {
+      this.robot.setDHJointAxesVisible(false);
+      if (chkDhAxes) chkDhAxes.checked = false;
+    }
+  }
+
   switchWorkspace(wsId) {
-    this.activeWorkspace = wsId;
+    let targetWs = wsId;
+    let openDh = false;
+    if (wsId === 'ws-dh') {
+      targetWs = 'ws-assembly';
+      openDh = true;
+    }
+
+    this.activeWorkspace = targetWs;
     document.querySelectorAll('.ws-tab').forEach(t => {
-      t.classList.toggle('active', t.getAttribute('data-ws') === wsId);
+      t.classList.toggle('active', t.getAttribute('data-ws') === targetWs);
     });
 
-    document.getElementById('ws-pane-assembly').style.display = (wsId === 'ws-assembly') ? 'block' : 'none';
-    document.getElementById('ws-pane-dh').style.display = (wsId === 'ws-dh') ? 'block' : 'none';
-    document.getElementById('ws-pane-control').style.display = (wsId === 'ws-control') ? 'block' : 'none';
+    document.getElementById('ws-pane-assembly').style.display = (targetWs === 'ws-assembly') ? 'block' : 'none';
+    document.getElementById('ws-pane-control').style.display = (targetWs === 'ws-control') ? 'block' : 'none';
     const settingsPane = document.getElementById('ws-pane-settings');
-    if (settingsPane) settingsPane.style.display = (wsId === 'ws-settings') ? 'block' : 'none';
+    if (settingsPane) settingsPane.style.display = (targetWs === 'ws-settings') ? 'block' : 'none';
 
     const leftPanel = document.getElementById('left-panel');
     const rightPanel = document.getElementById('right-panel');
     const resizerRight = document.getElementById('resizer-right');
     const btnToggleRight = document.getElementById('btn-toggle-right');
 
-    if (wsId === 'ws-assembly') {
-      leftPanel.style.width = '330px';
-      rightPanel.style.display = 'none';
-      resizerRight.style.display = 'none';
-      if (btnToggleRight) btnToggleRight.style.display = 'none';
-      this.robot.setDHJointAxesVisible(false);
+    const applyRightVisibility = (vis) => {
+      rightPanel.style.display = vis ? 'flex' : 'none';
+      resizerRight.style.display = vis ? 'flex' : 'none';
+      if (btnToggleRight) btnToggleRight.style.display = vis ? 'flex' : 'none';
+    };
+
+    if (targetWs === 'ws-assembly') {
+      leftPanel.style.width = '325px';
+      applyRightVisibility(false);
+      if (openDh) this.setDHPanelVisible(true);
+      if (this.robot.tcpAxes) this.robot.tcpAxes.visible = false;
       if (this.selectedPartIndex < 0) {
         this.viewport.detachGizmo();
       }
-      this.updateHUDStatus('Môi trường Gắn STL: Nhấp vào Part bất kỳ trên 3D để hiện Gốc riêng & chỉnh X,Y,Z', 'normal');
-    } else if (wsId === 'ws-dh') {
-      leftPanel.style.width = '430px';
-      rightPanel.style.display = 'none';
-      resizerRight.style.display = 'none';
-      if (btnToggleRight) btnToggleRight.style.display = 'none';
+      this.updateHUDStatus('Mô hình & DH: Nhấp Part để Kéo + Xoay trực tiếp, hoặc bấm "Bảng DH & TCP" khi cần chỉnh thông số', 'normal');
+    } else if (targetWs === 'ws-control') {
+      leftPanel.style.width = '335px';
+      rightPanel.classList.remove('collapsed');
+      applyRightVisibility(true);
+      if (btnToggleRight) btnToggleRight.innerText = '▶';
+      this.setDHPanelVisible(false);
       this.deselectPart();
-      this.viewport.detachGizmo();
-      this.updateHUDStatus('Môi trường Bảng DH & TCP: Chỉnh sửa thông số động học các khâu', 'normal');
-    } else if (wsId === 'ws-control') {
-      leftPanel.style.width = '320px';
-      rightPanel.style.display = 'flex';
-      resizerRight.style.display = 'flex';
-      if (btnToggleRight) btnToggleRight.style.display = 'flex';
-      this.robot.setDHJointAxesVisible(false);
-      this.deselectPart();
+      if (this.robot.tcpAxes) this.robot.tcpAxes.visible = true;
       this.viewport.attachGizmoTo(this.robot.tcpTarget);
-      this.updateHUDStatus('Môi trường Điều Khiển & Lập Trình: Kéo mũi TCP hoặc trượt góc khớp J1-J6', 'normal');
-    } else if (wsId === 'ws-settings') {
-      leftPanel.style.width = '360px';
-      rightPanel.style.display = 'none';
-      resizerRight.style.display = 'none';
-      if (btnToggleRight) btnToggleRight.style.display = 'none';
-      this.robot.setDHJointAxesVisible(false);
+      this.updateHUDStatus('Điều Khiển & Lập Trình: Kéo/Xoay mũi TCP, Jog Hệ Đế/Tool hoặc dạy điểm OLP', 'normal');
+    } else if (targetWs === 'ws-settings') {
+      leftPanel.style.width = '355px';
+      applyRightVisibility(false);
+      this.setDHPanelVisible(false);
       this.deselectPart();
+      if (this.robot.tcpAxes) this.robot.tcpAxes.visible = false;
       this.viewport.detachGizmo();
-      this.updateHUDStatus('Cài Đặt: Điều chỉnh lề an toàn, bán kính robot và thông số thuật toán né vật cản', 'normal');
+      this.updateHUDStatus('Cài Đặt: Điều chỉnh lề an toàn, bán kính robot và thông số động cơ STM32', 'normal');
     }
 
     setTimeout(() => this.viewport.onResize(), 20);
@@ -198,11 +226,11 @@ class AppController {
     const triggerOpenFile = () => this.stlManager.promptOpenModelBundle();
     const triggerSaveCurrent = async () => {
       const nameVal = document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName;
-      const ok = await this.stlManager.saveFullRobotModel(nameVal, false);
-      if (ok) {
-        this.updateHUDStatus(`💾 Đã lưu thành công Model "${this.stlManager.activeModelName}"`, 'normal');
-        this.toast?.(`Đã lưu Model "${this.stlManager.activeModelName}"`, 'success');
-      }
+      await this.stlManager.saveModelWithFolderLogic(nameVal, false);
+    };
+    const triggerChooseSaveFolder = async () => {
+      const nameVal = document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName;
+      await this.stlManager.saveModelWithFolderLogic(nameVal, true);
     };
     const triggerSaveAs = async () => {
       const defaultName = (document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName) + ' (Bản sao)';
@@ -211,6 +239,7 @@ class AppController {
       const cleanName = newName.trim();
       const ok = await this.stlManager.saveFullRobotModel(cleanName, true);
       if (ok) {
+        this.stlManager.setModelExternalPath(this.stlManager.activeModelId, null);
         const slug = this.stlManager.activeModelId || 'robot_model';
         await this.stlManager.exportCurrentModelBundle(`${slug}.robot.json`, true);
       }
@@ -233,12 +262,22 @@ class AppController {
     const triggerRestoreDefaults = async () => {
       await this.stlManager.restoreDefaultModelBlocks();
     };
-    const triggerDeleteActiveModel = async () => {
-      await this.stlManager.deleteOrResetModel(this.stlManager.activeModelId);
+    const triggerUnlistActiveModel = async () => {
+      await this.stlManager.unlistModelFromDropdown(this.stlManager.activeModelId);
+    };
+    const triggerDeleteActiveModelFile = async () => {
+      await this.stlManager.deleteModelFilePermanently(this.stlManager.activeModelId);
     };
 
-    const btnHeaderDelModel = document.getElementById('btn-header-delete-model');
-    if (btnHeaderDelModel) btnHeaderDelModel.onclick = triggerDeleteActiveModel;
+    const btnHeaderUnlist = document.getElementById('btn-header-unlist-model');
+    if (btnHeaderUnlist) btnHeaderUnlist.onclick = triggerUnlistActiveModel;
+    const btnHeaderDelFile = document.getElementById('btn-header-delete-file');
+    if (btnHeaderDelFile) btnHeaderDelFile.onclick = triggerDeleteActiveModelFile;
+
+    const menuUnlist = document.getElementById('menu-unlist-model');
+    if (menuUnlist) menuUnlist.onclick = triggerUnlistActiveModel;
+    const menuDelFile = document.getElementById('menu-delete-model-file');
+    if (menuDelFile) menuDelFile.onclick = triggerDeleteActiveModelFile;
 
     const btnClearAllParts = document.getElementById('btn-clear-all-parts');
     if (btnClearAllParts) btnClearAllParts.onclick = triggerClearAll3D;
@@ -247,12 +286,18 @@ class AppController {
 
     const btnQuickUndo = document.getElementById('btn-quick-undo');
     if (btnQuickUndo) btnQuickUndo.onclick = () => this.undo();
+    const btnQuickRedo = document.getElementById('btn-quick-redo');
+    if (btnQuickRedo) btnQuickRedo.onclick = () => this.redo();
 
     // Assembly sidebar buttons
     const btnAsmSave = document.getElementById('btn-assembly-save');
     if (btnAsmSave) btnAsmSave.onclick = triggerSaveCurrent;
-    const btnAsmDel = document.getElementById('btn-assembly-delete');
-    if (btnAsmDel) btnAsmDel.onclick = triggerDeleteActiveModel;
+    const btnAsmChooseFolder = document.getElementById('btn-assembly-choose-folder');
+    if (btnAsmChooseFolder) btnAsmChooseFolder.onclick = triggerChooseSaveFolder;
+    const btnAsmUnlist = document.getElementById('btn-assembly-unlist');
+    if (btnAsmUnlist) btnAsmUnlist.onclick = triggerUnlistActiveModel;
+    const btnAsmDelFile = document.getElementById('btn-assembly-delete-file');
+    if (btnAsmDelFile) btnAsmDelFile.onclick = triggerDeleteActiveModelFile;
 
     // Keyboard shortcuts: Ctrl+S (Save), Ctrl+Z (Undo), Ctrl+Y (Redo), Escape (Deselect), Delete
     window.addEventListener('keydown', async (e) => {
@@ -282,7 +327,8 @@ class AppController {
         }
       } else if (!ctrl && !e.altKey && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
         const k = e.key.toLowerCase();
-        if (k === 'w') document.getElementById('btn-gizmo-translate')?.click();
+        if (k === 'q') document.getElementById('btn-gizmo-universal')?.click();
+        else if (k === 'w') document.getElementById('btn-gizmo-translate')?.click();
         else if (k === 'e') document.getElementById('btn-gizmo-rotate')?.click();
         else if (k === 'r') document.getElementById('btn-gizmo-scale')?.click();
         else if (k === 'f') document.getElementById('btn-cam-fit')?.click();
@@ -1019,6 +1065,10 @@ class AppController {
           this.serialUI.logMessage('RX', msg.data);
         } else if (msg.type === 'serial_disconnected') {
           this.serialUI.handleUnexpectedDisconnect(msg.port);
+        } else if (msg.type === 'stream_progress') {
+          this.trajectoryManager?.handleStreamProgress?.(msg);
+        } else if (msg.type === 'stream_done') {
+          this.trajectoryManager?.handleStreamDone?.(msg);
         }
       } catch (err) {
         console.error("WS parse error:", err);
@@ -1193,7 +1243,10 @@ class AppController {
     );
     const reach = Math.round(a1 + a2 + d4 + d6 + tcpLen);
     const maxH = Math.round(d1 + a2 + d4 + d6 + tcpLen);
-    el.textContent = `Reach ≈ ${reach}mm · Cao max ≈ ${maxH}mm`;
+    const summaryText = `Reach ≈ ${reach}mm · Cao max ≈ ${maxH}mm`;
+    el.textContent = summaryText;
+    const sidebarReach = document.getElementById('dh-sidebar-reach');
+    if (sidebarReach) sidebarReach.textContent = summaryText;
   }
 
   collectDHFromTableUI() {
@@ -1240,6 +1293,47 @@ class AppController {
   }
 
   setupDHEditorControls() {
+    const btnToggleDh = document.getElementById('btn-toggle-dh-panel');
+    const dhPanel = document.getElementById('dh-floating-panel');
+    const btnCloseDh = document.getElementById('btn-close-dh-panel');
+    const btnMinDh = document.getElementById('btn-min-dh-panel');
+    const dhBody = document.getElementById('dh-floating-body');
+    const btnSubTable = document.getElementById('btn-dhsub-table');
+    const btnSubTcp = document.getElementById('btn-dhsub-tcp');
+    const paneTable = document.getElementById('dh-subpane-table');
+    const paneTcp = document.getElementById('dh-subpane-tcp');
+
+    if (btnToggleDh && dhPanel) {
+      btnToggleDh.onclick = () => {
+        const isHidden = dhPanel.style.display === 'none';
+        this.setDHPanelVisible(isHidden);
+      };
+    }
+    if (btnCloseDh) {
+      btnCloseDh.onclick = () => this.setDHPanelVisible(false);
+    }
+    if (btnMinDh && dhBody) {
+      btnMinDh.onclick = () => {
+        const hidden = dhBody.style.display === 'none';
+        dhBody.style.display = hidden ? 'block' : 'none';
+        btnMinDh.textContent = hidden ? '−' : '+';
+      };
+    }
+    if (btnSubTable && btnSubTcp && paneTable && paneTcp) {
+      btnSubTable.onclick = () => {
+        btnSubTable.classList.add('active');
+        btnSubTcp.classList.remove('active');
+        paneTable.style.display = 'block';
+        paneTcp.style.display = 'none';
+      };
+      btnSubTcp.onclick = () => {
+        btnSubTcp.classList.add('active');
+        btnSubTable.classList.remove('active');
+        paneTcp.style.display = 'block';
+        paneTable.style.display = 'none';
+      };
+    }
+
     const chkDhAxes = document.getElementById('chk-show-dh-axes');
     if (chkDhAxes) {
       chkDhAxes.onchange = (e) => {
@@ -1265,10 +1359,7 @@ class AppController {
             save_to_disk: true
           })
         });
-        this.robot.setDHJointAxesVisible(true);
-        const chkDhAxes = document.getElementById('chk-show-dh-axes');
-        if (chkDhAxes) chkDhAxes.checked = true;
-        this.updateHUDStatus('✅ Đã Auto Set Bảng DH & Tâm Khớp theo Gốc Riêng của từng Part!', 'normal');
+        this.updateHUDStatus('✅ Đã cập nhật Bảng DH theo Gốc Riêng của từng Part!', 'normal');
       };
     }
 
@@ -1454,13 +1545,21 @@ class AppController {
   }
 
   setupViewportTools() {
+    const btnUniv = document.getElementById('btn-gizmo-universal');
     const btnTrans = document.getElementById('btn-gizmo-translate');
     const btnRot = document.getElementById('btn-gizmo-rotate');
     const btnScale = document.getElementById('btn-gizmo-scale');
     const btnHide = document.getElementById('btn-gizmo-hide');
     const setActiveBtn = (activeBtn) => {
-      [btnTrans, btnRot, btnScale, btnHide].forEach(b => b && b.classList.toggle('active', b === activeBtn));
+      [btnUniv, btnTrans, btnRot, btnScale, btnHide].forEach(b => b && b.classList.toggle('active', b === activeBtn));
     };
+
+    if (btnUniv) {
+      btnUniv.onclick = () => {
+        this.viewport.setGizmoMode('universal');
+        setActiveBtn(btnUniv);
+      };
+    }
 
     btnTrans.onclick = () => {
       this.viewport.setGizmoMode('translate');
@@ -1852,6 +1951,9 @@ class AppController {
     const alertEl = document.getElementById('singularity-alert');
     if (result.success) {
       this.syncFromJoints(result.joint_angles);
+      if (this.isLiveModeActive() && document.getElementById('chk-sync-hw-jog')?.checked) {
+        this.serialUI?.sendJointJog?.(result.joint_angles, true);
+      }
       if (result.singularities && result.singularities.has_singularity) {
         let msg = "⚠️ Cảnh báo kỳ dị: ";
         if (result.singularities.wrist_singularity) msg += "Cổ tay (J5 ≈ 0°) ";
@@ -1885,34 +1987,443 @@ class AppController {
     if (chkEnv) chkEnv.onchange = (e) => this.stlManager.setSafetyEnvelopeVisible(e.target.checked);
   }
 
-  setupLiveHardwareToggle() {
+  /* --------- Operation Mode Safety Interlock (Mô Phỏng vs Thực Tế) --------- */
+  isLiveModeActive() {
+    return this.operationMode === 'live';
+  }
+
+  setOperationMode(mode, silent = false) {
+    const target = mode === 'live' ? 'live' : 'sim';
+    const chk = document.getElementById('chk-sync-hw-jog');
+    const btnSim = document.getElementById('btn-opmode-sim');
+    const btnLive = document.getElementById('btn-opmode-live');
+    const interlockCard = document.getElementById('mode-interlock-card');
+    const subControls = document.getElementById('live-jog-subcontrols');
+    const btnPlayReal = document.getElementById('btn-play-real');
+    const btnStreamUsb = document.getElementById('btn-stream-usb');
+
+    if (target === 'live') {
+      if (!silent) {
+        if (!this.serialUI?.isConnected) {
+          this.toast('⚠️ Chưa kết nối USB STM32 — đã mở Chế độ Thực Tế (Chờ kết nối cổng COM)', 'warning', 3200);
+        } else {
+          this.toast('🤖 Đã chuyển sang CHẾ ĐỘ THỰC TẾ — các lệnh chạy máy thật đã mở khóa!', 'warning', 3200);
+        }
+      }
+      this.operationMode = 'live';
+      if (chk) chk.checked = false;
+    } else {
+      this.operationMode = 'sim';
+      if (chk) chk.checked = false;
+      if (!silent) {
+        this.toast('🖥 Đã khóa an toàn về Chế độ Mô Phỏng — kéo Jog không làm quay cánh tay thật', 'success', 2400);
+      }
+    }
+
+    const isLive = this.operationMode === 'live';
+    btnSim?.classList.toggle('active-sim', !isLive);
+    btnLive?.classList.toggle('active-live', isLive);
+    interlockCard?.classList.toggle('live-active', isLive);
+    if (subControls) subControls.style.display = isLive ? 'block' : 'none';
+
+    if (btnPlayReal && !this.trajectoryManager?.isPlaying) {
+      btnPlayReal.disabled = !isLive;
+      btnPlayReal.innerHTML = isLive ? '🤖 Chạy Thực Tế' : '🔒 Chạy Thực Tế';
+    }
+    if (btnStreamUsb && !this.trajectoryManager?.isPlaying) {
+      btnStreamUsb.disabled = !isLive;
+      btnStreamUsb.innerHTML = isLive ? '⚡ Gửi G-code' : '🔒 Gửi G-code';
+    }
+
+    this._syncLiveSubText();
+  }
+
+  _syncLiveSubText() {
     const chk = document.getElementById('chk-sync-hw-jog');
     const sub = document.getElementById('hw-safety-sub');
-    const pill = document.getElementById('hud-mode-pill');
-    if (!chk) return;
-    const syncUI = () => {
-      const live = !!chk.checked;
-      if (sub) {
-        sub.textContent = live
-          ? 'ĐANG BẬT — mọi chuyển động sẽ gửi xuống cánh tay thật!'
-          : 'Tắt — kéo mô phỏng không làm robot thật chạy';
-      }
-      if (pill) {
-        pill.textContent = live ? 'LIVE HW' : 'SIM ONLY';
-        pill.classList.toggle('live', live);
-      }
-    };
-    chk.addEventListener('change', () => {
-      if (chk.checked && !this.serialUI?.isConnected) {
-        this.toast('Chưa kết nối cổng USB STM32 — chỉ đang ở chế độ chờ Live Jog', 'warning');
-      } else if (chk.checked) {
-        this.toast('Đã BẬT gửi lệnh thực tế (Live Jog) — cẩn thận va chạm!', 'warning');
+    const isLive = this.isLiveModeActive();
+    const dragOn = isLive && !!chk?.checked;
+    if (sub) {
+      if (!isLive) {
+        sub.textContent = 'Khóa an toàn — kéo Jog chỉ quay mô hình 3D';
+      } else if (dragOn) {
+        sub.textContent = '⚡ LIVE JOG BẬT — kéo thanh trượt / IK sẽ quay tay máy thật ngay lập tức!';
       } else {
-        this.toast('Đã chuyển về chế độ Chỉ Mô Phỏng (an toàn)', 'success');
+        sub.textContent = 'An toàn bước 1 — kéo 3D chọn tư thế rồi bấm "Gửi góc tới Mạch" hoặc "Chạy Thực Tế"';
       }
-      syncUI();
+    }
+  }
+
+  setupLiveHardwareToggle() {
+    const btnSim = document.getElementById('btn-opmode-sim');
+    const btnLive = document.getElementById('btn-opmode-live');
+    const chk = document.getElementById('chk-sync-hw-jog');
+    const btnSendOnce = document.getElementById('btn-send-pose-once');
+    const btnSyncFromHw = document.getElementById('btn-sync-3d-from-hw');
+
+    if (btnSim) btnSim.onclick = () => this.setOperationMode('sim');
+    if (btnLive) btnLive.onclick = () => this.setOperationMode('live');
+
+    if (chk) {
+      chk.addEventListener('change', () => {
+        if (!this.isLiveModeActive()) {
+          chk.checked = false;
+          return;
+        }
+        if (chk.checked) {
+          this.toast('⚡ Đã BẬT truyền Jog trực tiếp khi kéo — hãy thao tác chậm & cẩn thận!', 'warning', 3000);
+        } else {
+          this.toast('Đã tắt truyền Jog liên tục khi kéo', 'info', 2000);
+        }
+        this._syncLiveSubText();
+      });
+    }
+
+    if (btnSendOnce) {
+      btnSendOnce.onclick = () => {
+        if (!this.isLiveModeActive()) return;
+        if (!this.serialUI?.isConnected) {
+          this.toast('⚠️ Chưa kết nối cổng USB STM32!', 'error');
+          return;
+        }
+        if (this.serialUI.estopActive) {
+          this.toast('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP trước.', 'error');
+          return;
+        }
+        this.serialUI.sendJointJog(this.robot.joints, false, true);
+        this.toast('📤 Đã gửi góc khớp 3D hiện tại xuống mạch STM32', 'success');
+      };
+    }
+
+    if (btnSyncFromHw) {
+      btnSyncFromHw.onclick = async () => {
+        if (this.serialUI?.isConnected) {
+          await this.serialUI.pollSensorsOnce(false);
+          await new Promise(r => setTimeout(r, 180));
+        }
+        const hwAppQ = this.serialUI?.lastAppJoints;
+        if (Array.isArray(hwAppQ) && hwAppQ.length === 6) {
+          this.pushUndoState();
+          this.syncFromJoints(hwAppQ);
+          this.toast(`📥 Đã đồng bộ mô hình 3D theo vị trí mạch: [${hwAppQ.join('°, ')}°]`, 'success', 3200);
+        } else {
+          this.toast('Chưa nhận được phản hồi POS từ mạch (hãy kết nối COM và bấm đọc M114)', 'warning');
+        }
+      };
+    }
+
+    this.setOperationMode('sim', true);
+  }
+
+  /* --------- Multi-Robot Architecture Bar (6-DOF Active + Open Templates) --------- */
+  setupRobotArchitectureBar() {
+    const defaultCatalog = [
+      { id: 'articulated_6dof', name: 'Cánh Tay 6 Trục (6R Articulated)', dof: 6, joint_types: ['R','R','R','R','R','R'], status: 'active' },
+      {
+        id: 'scara_4dof', name: 'SCARA 4 Trục (RRPR)', dof: 4, joint_types: ['R','R','P','R'], status: 'template',
+        description: 'Robot gắp-đặt tốc độ cao mặt phẳng ngang: J1 & J2 quay song song trục Z, J3 tịnh tiến lên/xuống trục Z, J4 xoay mũi kẹp.',
+        default_params: { 'Khâu L1': '225 mm', 'Khâu L2': '175 mm', 'Hành trình Z (J3)': '150 mm', 'Xoay cổ tay J4': '±360°' }
+      },
+      {
+        id: 'palletizing_4dof', name: 'Palletizing 4-5 Trục (Cơ cấu bình hành)', dof: 4, joint_types: ['R','R','R','R'], status: 'template',
+        description: 'Robot bốc xếp bao/thùng hàng nặng lên Pallet: cơ cấu tứ giác bình hành tự giữ mặt bích luôn song song với mặt sàn.',
+        default_params: { 'Đế D1': '350 mm', 'Cánh tay trên A2': '450 mm', 'Cẳng tay A3': '500 mm', 'Tải trọng mẫu': '15 kg' }
+      },
+      {
+        id: 'delta_3dof', name: 'Delta Song Song (3-4 Trục)', dof: 4, joint_types: ['R','R','R','R'], status: 'template',
+        description: 'Robot chuỗi đóng song song 3 nhánh siêu tốc chuyên gắp phân loại sản phẩm chạy trên băng tải với gia tốc lớn.',
+        default_params: { 'Bán kính đế R_b': '160 mm', 'Bán kính bích R_e': '55 mm', 'Tay đòn trên': '200 mm', 'Thanh truyền song song': '420 mm' }
+      },
+      {
+        id: 'cobot_7dof', name: 'Cobot 7 Trục / 6R + Rail Tuyến Tính', dof: 7, joint_types: ['P','R','R','R','R','R','R'], status: 'template',
+        description: 'Hệ cánh tay 6 bậc tự do gắn trên ray trượt tuyến tính thứ 7 (Linear Track) hoặc cánh tay 7 khớp xoay dư dẫn động né vật cản hẹp.',
+        default_params: { 'Hành trình Rail J0': '1200 mm', 'Cấu trúc tay': '6R Spherical Wrist', 'Tối ưu Null-space': 'Manipulability Max', 'Chuẩn gói': '.robot.json v1' }
+      }
+    ];
+
+    this.robotArchCatalog = defaultCatalog;
+    const tabs = document.querySelectorAll('.arch-tab');
+    const overlay = document.getElementById('arch-template-overlay');
+    const btnBack = document.getElementById('btn-arch-back-6dof');
+
+    const selectArch = (archId) => {
+      tabs.forEach(t => t.classList.toggle('active', t.dataset.arch === archId));
+      if (archId === 'articulated_6dof') {
+        if (overlay) overlay.style.display = 'none';
+        return;
+      }
+      const item = this.robotArchCatalog.find(a => a.id === archId) || defaultCatalog.find(a => a.id === archId);
+      if (!item || !overlay) return;
+
+      document.getElementById('arch-tpl-title').textContent = item.name;
+      document.getElementById('arch-tpl-desc').textContent = item.description || '';
+
+      const jointsBox = document.getElementById('arch-tpl-joints');
+      if (jointsBox) {
+        jointsBox.innerHTML = (item.joint_types || []).map((jt, idx) => {
+          const isP = jt === 'P';
+          return `<span class="arch-joint-node ${isP ? 'prismatic' : ''}">J${idx + 1}: ${isP ? 'Tịnh tiến (P)' : 'Khớp xoay (R)'}</span>` +
+            (idx < item.joint_types.length - 1 ? '<span style="color:var(--text-dim);">→</span>' : '');
+        }).join('');
+      }
+
+      const paramsBox = document.getElementById('arch-tpl-params');
+      if (paramsBox) {
+        const entries = Object.entries(item.default_params || {});
+        paramsBox.innerHTML = entries.map(([k, v]) => `
+          <div class="arch-param-box">
+            <span style="color:var(--text-dim);">${k}</span>
+            <strong style="color:var(--accent);font-family:var(--font-mono);">${v}</strong>
+          </div>
+        `).join('');
+      }
+      overlay.style.display = 'flex';
+    };
+
+    tabs.forEach(tab => {
+      tab.onclick = () => selectArch(tab.dataset.arch);
     });
-    syncUI();
+    if (btnBack) {
+      btnBack.onclick = () => selectArch('articulated_6dof');
+    }
+  }
+
+  /* --------- Standard Robot Coordinate Jogging (Base / Tool TCP / User Frame) --------- */
+  setupCartesianJogControls() {
+    const frameSel = document.getElementById('jog-frame-select');
+    const ufBox = document.getElementById('user-frame-config-box');
+    if (frameSel && ufBox) {
+      frameSel.onchange = () => {
+        ufBox.style.display = frameSel.value === 'user' ? 'block' : 'none';
+      };
+    }
+
+    const stepBtns = document.querySelectorAll('.cart-step-btn');
+    stepBtns.forEach(btn => {
+      btn.onclick = () => {
+        this.cartStepMm = parseFloat(btn.dataset.mm) || 10;
+        this.cartStepDeg = parseFloat(btn.dataset.deg) || 5;
+        stepBtns.forEach(b => b.classList.toggle('btn-primary', b === btn));
+      };
+    });
+
+    document.querySelectorAll('.cart-jog-btn').forEach(btn => {
+      btn.onclick = () => {
+        const axis = btn.dataset.axis;
+        const dir = parseFloat(btn.dataset.dir) || 1;
+        this.performCartesianJog(axis, dir);
+      };
+    });
+  }
+
+  performCartesianJog(axis, dir) {
+    this.pushUndoState();
+    const frame = document.getElementById('jog-frame-select')?.value || 'base';
+    const curPose = this.robot.getTCPWorldPose();
+    const stepMm = this.cartStepMm * dir;
+    const stepDeg = this.cartStepDeg * dir;
+
+    // Build current TCP world matrix in Robotics Z-up coordinates
+    const deg2rad = (d) => (d * Math.PI) / 180.0;
+    const rad2deg = (r) => (r * 180.0) / Math.PI;
+
+    // Using Three.js Euler('ZYX') directly in Robotics Z-up space: R = Rz(yaw) * Ry(pitch) * Rx(roll)
+    const qCur = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(deg2rad(curPose.roll), deg2rad(curPose.pitch), deg2rad(curPose.yaw), 'ZYX')
+    );
+    const pCur = new THREE.Vector3(curPose.x, curPose.y, curPose.z);
+
+    const isRot = axis.startsWith('r');
+    if (!isRot) {
+      const localDelta = new THREE.Vector3(
+        axis === 'x' ? stepMm : 0,
+        axis === 'y' ? stepMm : 0,
+        axis === 'z' ? stepMm : 0
+      );
+      if (frame === 'tool') {
+        localDelta.applyQuaternion(qCur);
+      } else if (frame === 'user') {
+        const ufRz = parseFloat(document.getElementById('uf-rz')?.value) || 0;
+        localDelta.applyAxisAngle(new THREE.Vector3(0, 0, 1), deg2rad(ufRz));
+      }
+      pCur.add(localDelta);
+    } else {
+      const rotAxisVec = new THREE.Vector3(
+        axis === 'rx' ? 1 : 0,
+        axis === 'ry' ? 1 : 0,
+        axis === 'rz' ? 1 : 0
+      );
+      const qDelta = new THREE.Quaternion().setFromAxisAngle(rotAxisVec, deg2rad(stepDeg));
+      if (frame === 'tool') {
+        qCur.multiply(qDelta); // Intrinsic Tool-frame rotation
+      } else if (frame === 'user') {
+        const ufRz = parseFloat(document.getElementById('uf-rz')?.value) || 0;
+        const qUf = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), deg2rad(ufRz));
+        const qWorldDelta = qUf.clone().multiply(qDelta).multiply(qUf.clone().invert());
+        qCur.premultiply(qWorldDelta);
+      } else {
+        qCur.premultiply(qDelta); // Extrinsic Base-frame rotation
+      }
+    }
+
+    const eNew = new THREE.Euler().setFromQuaternion(qCur, 'ZYX');
+    const r2 = (v) => Math.round(v * 100) / 100;
+    this.requestIK({
+      x: r2(pCur.x),
+      y: r2(pCur.y),
+      z: r2(pCur.z),
+      roll: r2(rad2deg(eNew.x)),
+      pitch: r2(rad2deg(eNew.y)),
+      yaw: r2(rad2deg(eNew.z))
+    });
+  }
+
+  /* --------- Studio View Layout, UI Zoom, Gizmo Size, Vertical Splitters & Draggable Tools --------- */
+  setupStudioLayoutAndFloatingTools() {
+    const leftPanel = document.getElementById('left-panel');
+    const rightPanel = document.getElementById('right-panel');
+    const resizerRight = document.getElementById('resizer-right');
+    const btnLayoutLeft = document.getElementById('btn-layout-left');
+    const btnLayoutZen = document.getElementById('btn-layout-zen');
+
+    if (btnLayoutLeft) {
+      btnLayoutLeft.onclick = () => {
+        leftPanel.classList.toggle('collapsed');
+        const vis = !leftPanel.classList.contains('collapsed');
+        btnLayoutLeft.classList.toggle('active', vis);
+        const toggleL = document.getElementById('btn-toggle-left');
+        if (toggleL) toggleL.innerText = vis ? '◀' : '▶';
+        this.viewport.onResize();
+      };
+    }
+
+    if (btnLayoutZen) {
+      btnLayoutZen.onclick = () => {
+        this.zenMode = !this.zenMode;
+        btnLayoutZen.classList.toggle('active', this.zenMode);
+        if (this.zenMode) {
+          leftPanel.classList.add('collapsed');
+          rightPanel.classList.add('collapsed');
+          btnLayoutLeft?.classList.remove('active');
+          this.toast('⛶ Chế độ Toàn màn hình 3D (Bấm lại ⛶ để hiện các cột công cụ)', 'info', 2200);
+        } else {
+          leftPanel.classList.remove('collapsed');
+          btnLayoutLeft?.classList.add('active');
+          if (this.activeWorkspace === 'ws-control') {
+            rightPanel.classList.remove('collapsed');
+            rightPanel.style.display = 'flex';
+            resizerRight.style.display = 'flex';
+          }
+        }
+        setTimeout(() => this.viewport.onResize(), 25);
+      };
+    }
+
+    // UI Zoom / Scale selector
+    const uiScaleSel = document.getElementById('ui-scale-select');
+    if (uiScaleSel) {
+      const savedScale = localStorage.getItem('lakrobo6_ui_scale');
+      if (savedScale) {
+        uiScaleSel.value = savedScale;
+        document.body.style.zoom = savedScale;
+      }
+      uiScaleSel.onchange = () => {
+        const val = uiScaleSel.value || '1';
+        document.body.style.zoom = val;
+        try { localStorage.setItem('lakrobo6_ui_scale', val); } catch (_) {}
+        setTimeout(() => this.viewport.onResize(), 30);
+      };
+    }
+
+    // Gizmo 3D Handle Size Slider
+    const sliderGizmo = document.getElementById('slider-gizmo-size');
+    const lblGizmo = document.getElementById('lbl-gizmo-size');
+    if (sliderGizmo) {
+      sliderGizmo.addEventListener('input', (e) => {
+        const val = parseFloat(e.target.value) || 0.75;
+        if (lblGizmo) lblGizmo.textContent = `${val.toFixed(2)}x`;
+        this.viewport.setGizmoSize(val);
+      });
+    }
+
+    // Minimize / Expand button on Floating Part Inspector
+    const btnMinInsp = document.getElementById('btn-min-inspector');
+    const inspBody = document.getElementById('inspector-body-wrap');
+    if (btnMinInsp && inspBody) {
+      btnMinInsp.onclick = () => {
+        const hidden = inspBody.style.display === 'none';
+        inspBody.style.display = hidden ? 'block' : 'none';
+        btnMinInsp.textContent = hidden ? '−' : '+';
+      };
+    }
+
+    // Vertical Resizers for Waypoint List & Serial Terminal
+    const makeVerticalResizer = (resizerId, targetId, minH, maxH) => {
+      const resizer = document.getElementById(resizerId);
+      const target = document.getElementById(targetId);
+      if (!resizer || !target) return;
+      resizer.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        const startY = e.clientY;
+        const startH = target.getBoundingClientRect().height;
+        resizer.classList.add('dragging');
+        const onMove = (ev) => {
+          const nextH = Math.min(maxH, Math.max(minH, startH + (ev.clientY - startY)));
+          target.style.height = `${Math.round(nextH)}px`;
+          target.style.maxHeight = `${Math.round(nextH)}px`;
+        };
+        const onUp = () => {
+          resizer.classList.remove('dragging');
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    };
+    makeVerticalResizer('resizer-waypoints', 'waypoint-list', 100, 560);
+    makeVerticalResizer('resizer-terminal', 'serial-terminal', 80, 480);
+
+    // Draggable Floating Panels inside 3D Viewport (#part-inspector-box & #measure-readout)
+    const makeFloatingDraggable = (panelId) => {
+      const panel = document.getElementById(panelId);
+      const handle = panel?.querySelector('.floating-drag-handle');
+      const parent = document.getElementById('viewport-wrapper');
+      if (!panel || !handle || !parent) return;
+
+      handle.addEventListener('mousedown', (e) => {
+        if (e.target.closest('button, input, select')) return;
+        e.preventDefault();
+        const parentRect = parent.getBoundingClientRect();
+        const panelRect = panel.getBoundingClientRect();
+        const offsetX = e.clientX - panelRect.left;
+        const offsetY = e.clientY - panelRect.top;
+
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
+        panel.style.left = `${panelRect.left - parentRect.left}px`;
+        panel.style.top = `${panelRect.top - parentRect.top}px`;
+
+        const onMove = (ev) => {
+          const pRect = parent.getBoundingClientRect();
+          const maxLeft = Math.max(0, pRect.width - panel.offsetWidth - 6);
+          const maxTop = Math.max(0, pRect.height - 46);
+          const nextLeft = Math.min(maxLeft, Math.max(6, ev.clientX - pRect.left - offsetX));
+          const nextTop = Math.min(maxTop, Math.max(6, ev.clientY - pRect.top - offsetY));
+          panel.style.left = `${Math.round(nextLeft)}px`;
+          panel.style.top = `${Math.round(nextTop)}px`;
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    };
+    makeFloatingDraggable('part-inspector-box');
+    makeFloatingDraggable('measure-readout');
+    makeFloatingDraggable('dh-floating-panel');
   }
 
   toast(message, type = 'info', durationMs = 2800) {

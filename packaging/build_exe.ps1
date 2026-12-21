@@ -66,6 +66,12 @@ if ($LASTEXITCODE -ne 0) { throw "Asset preparation failed" }
 $ErrorActionPreference = "Stop"
 
 Write-Host "=== [4/4] Building LAKRobo6Studio.exe (PyInstaller --onedir) ===" -ForegroundColor Cyan
+$RunningApp = Get-Process -Name "LAKRobo6Studio" -ErrorAction SilentlyContinue
+if ($RunningApp) {
+    Write-Host "Closing running LAKRobo6Studio.exe instance before updating files..." -ForegroundColor Yellow
+    $RunningApp | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+}
 $ErrorActionPreference = "Continue"
 & python -m PyInstaller --clean --noconfirm (Join-Path $PSScriptRoot "LAKRobo6.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }

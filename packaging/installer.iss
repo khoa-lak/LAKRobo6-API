@@ -3,7 +3,7 @@
 ; Build with: ISCC.exe packaging\installer.iss
 
 #define MyAppName "LAKRobo6 3D OLP Studio"
-#define MyAppVersion "2.3.0"
+#define MyAppVersion "3.2.0"
 #define MyAppPublisher "LAK Robotics"
 #define MyAppExeName "LAKRobo6Studio.exe"
 #define MyAppId "{{9B6B1E5C-4D7F-4D4E-9A55-7F8B4C20F1A6}"
@@ -33,7 +33,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\dist\LAKRobo6Studio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\LAKRobo6Studio\*"; DestDir: "{app}"; Excludes: "portable.flag,user_data\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

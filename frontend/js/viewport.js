@@ -112,33 +112,70 @@ class Viewport3D {
     this.scene.add(fillLight);
   }
 
+  _makeAxisBadgeSprite(text, bgFill, borderColor, textColor, scaleW = 36, scaleH = 18) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 80;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = bgFill;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.roundRect(6, 8, 148, 64, 16);
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = 'bold 34px Consolas, monospace';
+    ctx.fillStyle = textColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 80, 41);
+    const tex = new THREE.CanvasTexture(canvas);
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+    sp.scale.set(scaleW, scaleH, 1);
+    sp.userData.ignoreMeasure = true;
+    sp.renderOrder = 950;
+    return sp;
+  }
+
   setupFixedReferenceOrigin() {
     this.gridHelper = new THREE.GridHelper(1200, 24, 0x263449, 0x151e2c);
     this.gridHelper.position.y = 0;
     this.scene.add(this.gridHelper);
 
+    // GỐC TỌA ĐỘ CỨNG CỐ ĐỊNH (0, 0, 0): Tông Trắng-Bạc Kim Loại đồng nhất để phân biệt 100% với trục màu Đỏ/Lục/Lam của Part đang chọn
     this.fixedOriginGroup = new THREE.Group();
     this.fixedOriginGroup.name = "Fixed_Reference_Origin";
+    this.fixedOriginGroup.userData.ignoreMeasure = true;
 
-    const axisLen = 180;
-    const headLen = 18;
-    const headWidth = 8;
-    const arrowX = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0), axisLen, 0xff2e4c, headLen, headWidth);
-    const arrowY = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0, 0), axisLen, 0x00e676, headLen, headWidth);
-    const arrowZ = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0), axisLen, 0x00b0ff, headLen, headWidth);
+    const axisLen = 160;
+    const headLen = 15;
+    const headWidth = 6.5;
+    const arrowX = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0), axisLen, 0xcbd5e1, headLen, headWidth);
+    const arrowY = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0, 0), axisLen, 0xcbd5e1, headLen, headWidth);
+    const arrowZ = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0), axisLen, 0x94a3b8, headLen, headWidth);
 
-    const originSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(5, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    const originCube = new THREE.Mesh(
+      new THREE.BoxGeometry(9, 9, 9),
+      new THREE.MeshBasicMaterial({ color: 0xf8fafc })
     );
     const originRing = new THREE.Mesh(
-      new THREE.RingGeometry(18, 21, 32),
-      new THREE.MeshBasicMaterial({ color: 0x00d2ff, side: THREE.DoubleSide })
+      new THREE.RingGeometry(17, 20.5, 32),
+      new THREE.MeshBasicMaterial({ color: 0x94a3b8, side: THREE.DoubleSide })
     );
     originRing.rotation.x = -Math.PI / 2;
     originRing.position.y = 0.5;
 
-    this.fixedOriginGroup.add(arrowX, arrowY, arrowZ, originSphere, originRing);
+    const lblBase = this._makeAxisBadgeSprite('0,0,0', 'rgba(15,23,42,0.92)', '#94a3b8', '#f8fafc', 38, 17);
+    lblBase.position.set(-22, 11, 22);
+    const lblX0 = this._makeAxisBadgeSprite('X₀', 'rgba(15,23,42,0.9)', '#cbd5e1', '#f8fafc', 25, 14);
+    lblX0.position.set(axisLen + 14, 4, 0);
+    const lblY0 = this._makeAxisBadgeSprite('Y₀', 'rgba(15,23,42,0.9)', '#cbd5e1', '#f8fafc', 25, 14);
+    lblY0.position.set(0, 4, -(axisLen + 14));
+    const lblZ0 = this._makeAxisBadgeSprite('Z₀', 'rgba(15,23,42,0.9)', '#cbd5e1', '#f8fafc', 25, 14);
+    lblZ0.position.set(0, axisLen + 14, 0);
+
+    this.fixedOriginGroup.add(arrowX, arrowY, arrowZ, originCube, originRing, lblBase, lblX0, lblY0, lblZ0);
+    this.fixedOriginGroup.traverse(c => { c.userData.ignoreMeasure = true; });
     this.scene.add(this.fixedOriginGroup);
   }
 
@@ -186,12 +223,8 @@ class Viewport3D {
     if (this.fixedOriginGroup) this.fixedOriginGroup.visible = !!visible;
   }
 
-  setupGizmo() {
-    this.gizmo = new THREE.TransformControls(this.camera, this.renderer.domElement);
-    this.gizmo.setSize(0.75);
-    this.gizmo.setSpace('world');
-
-    this.gizmo.traverse((obj) => {
+  _applyRoboticsGizmoColors(tc) {
+    tc.traverse((obj) => {
       if (!obj.material) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       mats.forEach((mat) => {
@@ -208,13 +241,60 @@ class Viewport3D {
         }
       });
     });
+  }
+
+  _pruneGizmoHandles(tc, modeKey, removeNames) {
+    const gMap = tc?._gizmo?.gizmo?.[modeKey];
+    const pMap = tc?._gizmo?.picker?.[modeKey];
+    [gMap, pMap].forEach((grp) => {
+      if (!grp || !Array.isArray(grp.children)) return;
+      for (let i = grp.children.length - 1; i >= 0; i--) {
+        if (removeNames.includes(grp.children[i].name)) {
+          grp.remove(grp.children[i]);
+        }
+      }
+    });
+  }
+
+  setupGizmo() {
+    this.gizmoBaseSize = 0.78;
+    this.gizmoDisplayMode = 'universal'; // 'universal' (Kéo + Xoay đồng thời) | 'translate' | 'rotate' | 'scale' | 'hide'
+
+    // 1. Register Rotation Rings Gizmo FIRST so clicking an inner rotation arc gets priority cleanly over arrow shafts
+    this.rotateGizmo = new THREE.TransformControls(this.camera, this.renderer.domElement);
+    this.rotateGizmo.setMode('rotate');
+    this.rotateGizmo.setSize(this.gizmoBaseSize * 0.66);
+    this.rotateGizmo.setSpace('world');
+    this._pruneGizmoHandles(this.rotateGizmo, 'rotate', ['E', 'XYZE']);
+    this._applyRoboticsGizmoColors(this.rotateGizmo);
+
+    // 2. Primary Translation / Solo Gizmo
+    this.gizmo = new THREE.TransformControls(this.camera, this.renderer.domElement);
+    this.gizmo.setMode('translate');
+    this.gizmo.setSize(this.gizmoBaseSize);
+    this.gizmo.setSpace('world');
+    this._pruneGizmoHandles(this.gizmo, 'translate', ['XYZ', 'XY', 'YZ', 'XZ']);
+    this._applyRoboticsGizmoColors(this.gizmo);
+
+    // Coordinate dragging between rotateGizmo, gizmo, and OrbitControls
+    this.rotateGizmo.addEventListener('dragging-changed', (event) => {
+      this.isGizmoDragging = event.value;
+      this.controls.enabled = !event.value;
+      this.gizmo.enabled = !event.value;
+      if (this.onGizmoDragging) this.onGizmoDragging(event.value);
+    });
+
+    this.rotateGizmo.addEventListener('change', () => {
+      if (this.onGizmoChange && this.rotateGizmo.object && this.isGizmoDragging) {
+        this.onGizmoChange(this.rotateGizmo.object);
+      }
+    });
 
     this.gizmo.addEventListener('dragging-changed', (event) => {
       this.isGizmoDragging = event.value;
       this.controls.enabled = !event.value;
-      if (this.onGizmoDragging) {
-        this.onGizmoDragging(event.value);
-      }
+      this.rotateGizmo.enabled = !event.value && (this.gizmoDisplayMode === 'universal');
+      if (this.onGizmoDragging) this.onGizmoDragging(event.value);
     });
 
     this.gizmo.addEventListener('change', () => {
@@ -223,6 +303,14 @@ class Viewport3D {
       }
     });
 
+    // Ensure hover highlight never lights up both an arrow and a rotation ring at once
+    this.renderer.domElement.addEventListener('pointermove', () => {
+      if (!this.isGizmoDragging && this.gizmoDisplayMode === 'universal' && this.rotateGizmo.axis && this.gizmo.axis) {
+        this.gizmo.axis = null;
+      }
+    });
+
+    this.scene.add(this.rotateGizmo);
     this.scene.add(this.gizmo);
   }
 
@@ -265,6 +353,9 @@ class Viewport3D {
     this.controls.update();
     if (this.gizmo) {
       this.gizmo.camera = this.camera;
+    }
+    if (this.rotateGizmo) {
+      this.rotateGizmo.camera = this.camera;
     }
   }
 
@@ -1177,27 +1268,65 @@ class Viewport3D {
     this.pickableObjects = objectsArray;
   }
 
-  setGizmoMode(mode) {
-    if (mode === 'hide') {
+  setGizmoSize(size) {
+    const s = Math.max(0.25, Math.min(2.0, parseFloat(size) || 0.78));
+    this.gizmoBaseSize = s;
+    if (this.gizmo) {
+      this.gizmo.setSize(s);
+    }
+    if (this.rotateGizmo) {
+      this.rotateGizmo.setSize(s * 0.66);
+    }
+  }
+
+  _syncGizmoAttachment() {
+    if (!this.currentGizmoObject || this.gizmoDisplayMode === 'hide') {
       this.gizmo.detach();
-    } else if (this.currentGizmoObject) {
+      this.gizmo.enabled = false;
+      this.rotateGizmo.detach();
+      this.rotateGizmo.enabled = false;
+      return;
+    }
+
+    if (this.gizmoDisplayMode === 'universal') {
+      this.gizmo.setMode('translate');
+      this.gizmo.enabled = true;
       this.gizmo.attach(this.currentGizmoObject);
-      this.gizmo.setMode(mode);
+
+      this.rotateGizmo.setMode('rotate');
+      this.rotateGizmo.enabled = true;
+      this.rotateGizmo.attach(this.currentGizmoObject);
+    } else {
+      this.rotateGizmo.detach();
+      this.rotateGizmo.enabled = false;
+
+      this.gizmo.setMode(this.gizmoDisplayMode);
+      this.gizmo.enabled = true;
+      this.gizmo.attach(this.currentGizmoObject);
+    }
+  }
+
+  setGizmoMode(mode) {
+    this.gizmoDisplayMode = mode || 'universal';
+    this._syncGizmoAttachment();
+    // Show fallback part axes ONLY when Gizmo is hidden ('hide'), avoiding duplicate overlapping arrows!
+    if (window.app?.robot) {
+      window.app.robot.setPartFallbackAxesVisible?.(this.gizmoDisplayMode === 'hide');
     }
   }
 
   attachGizmoTo(object) {
-    this.currentGizmoObject = object;
-    if (object) {
-      this.gizmo.attach(object);
-    } else {
-      this.gizmo.detach();
+    this.currentGizmoObject = object || null;
+    if (this.gizmoDisplayMode === 'hide' && object) {
+      this.gizmoDisplayMode = 'universal';
     }
+    this._syncGizmoAttachment();
   }
 
   detachGizmo() {
     this.currentGizmoObject = null;
     this.gizmo.detach();
+    this.rotateGizmo?.detach();
   }
 
   setCameraView(view) {

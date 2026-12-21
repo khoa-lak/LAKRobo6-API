@@ -19,6 +19,7 @@ class SerialUI {
     this.motorsEnabled = false;
     this.estopActive = false;
     this.lastHwJoints = null;
+    this.lastAppJoints = null;
     this._motorSettings = null;
     this.sensorPollTimer = null;
     this.silentPollPending = false;
@@ -244,7 +245,7 @@ class SerialUI {
       }
     }
 
-    // Parse hardware joint feedback: "POS: J1=... J2=... "
+    // Parse hardware joint feedback: "POS: J1=... J2=... " and convert back to App sign convention!
     if (direction === 'RX' && typeof msg === 'string' && msg.includes('POS:')) {
       const mNamed = [];
       for (let i = 1; i <= 6; i++) {
@@ -253,9 +254,11 @@ class SerialUI {
       }
       if (mNamed.length === 6) {
         this.lastHwJoints = mNamed;
+        const signs = window.app?.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
+        this.lastAppJoints = mNamed.map((v, i) => Number((v * (signs[i] || 1)).toFixed(2)));
         const ro = document.getElementById('hw-joints-readout');
         if (ro) {
-          ro.textContent = mNamed.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
+          ro.textContent = this.lastAppJoints.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
         }
       }
     }
@@ -675,12 +678,19 @@ class SerialUI {
     }
   }
 
-  sendJointJog(jointsDeg, throttled = true) {
-    if (!this.isConnected || !Array.isArray(jointsDeg) || jointsDeg.length < 6) return;
+  sendJointJog(jointsDeg, throttled = true, forceInLiveMode = false) {
+    // Hard safety interlock: NEVER transmit jog commands while App is in Simulation Mode!
+    if (window.app && typeof window.app.isLiveModeActive === 'function' && !window.app.isLiveModeActive()) {
+      return;
+    }
+    if (!forceInLiveMode) {
+      const chk = document.getElementById('chk-sync-hw-jog');
+      if (!chk || !chk.checked) return;
+    }
+    if (!this.isConnected || this.estopActive || !Array.isArray(jointsDeg) || jointsDeg.length < 6) return;
     const speed = this.getMotorSettings().speed || 100;
-    // J1, J3, J5 move in physical negative direction from Home 0°, mapped from App '+' values
-    const APP_TO_HW_SIGN = [-1, 1, -1, 1, -1, 1];
-    const hwJoints = jointsDeg.slice(0, 6).map((v, idx) => ((parseFloat(v) || 0) * APP_TO_HW_SIGN[idx]).toFixed(2));
+    const signs = window.app?.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
+    const hwJoints = jointsDeg.slice(0, 6).map((v, idx) => ((parseFloat(v) || 0) * (signs[idx] || 1)).toFixed(2));
     const cmd = `$MJ,${hwJoints.join(',')},${speed}`;
 
     const dispatch = () => {

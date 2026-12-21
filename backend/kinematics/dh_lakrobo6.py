@@ -26,7 +26,79 @@ DEFAULT_LINK_OFFSETS = [
 ]
 
 # Single source of truth for App <-> STM32 Hardware joint sign mapping
-APP_TO_HW_SIGN = [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0]
+DEFAULT_APP_TO_HW_SIGN = [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0]
+APP_TO_HW_SIGN = list(DEFAULT_APP_TO_HW_SIGN)
+
+# Catalog of open robot topologies (6-DOF active & complete; other topologies ready for deep expansion)
+ROBOT_ARCHITECTURES = [
+    {
+        "id": "articulated_6dof",
+        "name": "Cánh Tay 6 Trục (6R Articulated)",
+        "short_name": "6-DOF Arm",
+        "dof": 6,
+        "joint_types": ["R", "R", "R", "R", "R", "R"],
+        "status": "active",
+        "badge": "Đầy đủ",
+        "description": "Cánh tay công nghiệp 6 bậc tự do khớp xoay (Shoulder-Elbow-Spherical Wrist), hỗ trợ đầy đủ FK/IK, MoveJ/MoveL/MoveC, RRT-Connect và STM32.",
+    },
+    {
+        "id": "scara_4dof",
+        "name": "SCARA 4 Trục (RRPR)",
+        "short_name": "SCARA 4-DOF",
+        "dof": 4,
+        "joint_types": ["R", "R", "P", "R"],
+        "status": "template",
+        "badge": "Khung mở rộng",
+        "description": "Robot gắp-đặt tốc độ cao mặt phẳng ngang (J1, J2 quay song song Z; J3 tịnh tiến Z; J4 xoay cổ tay).",
+        "default_params": {"L1_mm": 225.0, "L2_mm": 175.0, "Z_stroke_mm": 150.0, "theta4_range_deg": 360.0},
+    },
+    {
+        "id": "palletizing_4dof",
+        "name": "Palletizing 4-5 Trục (Cơ cấu bình hành)",
+        "short_name": "Palletizing",
+        "dof": 4,
+        "joint_types": ["R", "R", "R", "R"],
+        "status": "template",
+        "badge": "Khung mở rộng",
+        "description": "Cánh tay bốc xếp hàng tải trọng lớn luôn giữ mặt bích song song mặt sàn nhờ cơ cấu liên kết bình hành.",
+        "default_params": {"base_h_mm": 350.0, "upper_arm_mm": 450.0, "forearm_mm": 500.0, "payload_kg": 15.0},
+    },
+    {
+        "id": "delta_3dof",
+        "name": "Delta Song Song (3-4 Trục)",
+        "short_name": "Delta Parallel",
+        "dof": 4,
+        "joint_types": ["R", "R", "R", "R"],
+        "status": "template",
+        "badge": "Khung mở rộng",
+        "description": "Robot chuỗi đóng song song siêu tốc dùng cho phân loại sản phẩm trên băng tải.",
+        "default_params": {"base_radius_mm": 160.0, "ee_radius_mm": 55.0, "bicep_mm": 200.0, "forearm_mm": 420.0},
+    },
+    {
+        "id": "cobot_7dof",
+        "name": "Cobot 7 Trục / 6R + Rail Tuyến Tính",
+        "short_name": "7-DOF / Rail",
+        "dof": 7,
+        "joint_types": ["P", "R", "R", "R", "R", "R", "R"],
+        "status": "template",
+        "badge": "Khung mở rộng",
+        "description": "Cánh tay 6 bậc kết hợp trục trượt tuyến tính thứ 7 (Linear Track) hoặc khớp khuỷu dư dẫn động (Redundant Manipulator).",
+        "default_params": {"rail_stroke_mm": 1200.0, "nullspace_opt": "mani_max"},
+    },
+]
+
+
+def get_app_to_hw_sign() -> list[float]:
+    return list(APP_TO_HW_SIGN)
+
+
+def set_app_to_hw_sign(signs: list[float] | None) -> list[float]:
+    global APP_TO_HW_SIGN
+    if isinstance(signs, (list, tuple)) and len(signs) >= 6:
+        APP_TO_HW_SIGN = [-1.0 if float(signs[i]) < 0 else 1.0 for i in range(6)]
+    else:
+        APP_TO_HW_SIGN = list(DEFAULT_APP_TO_HW_SIGN)
+    return get_app_to_hw_sign()
 
 # Matching robot.js _applyJointNodeRotation() exactly:
 # J3, J4, J5 invert input angle; J1 negates totalDeg (including sim_home_offset).

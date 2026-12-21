@@ -125,8 +125,9 @@ def main():
                 try:
                     init_dir = directory.strip() if directory and Path(directory.strip()).exists() else str(MODELS_DIR.resolve())
                     Path(init_dir).mkdir(parents=True, exist_ok=True)
+                    save_dlg = getattr(getattr(webview, "FileDialog", None), "SAVE", getattr(webview, "SAVE_DIALOG", 30))
                     res = self._window.create_file_dialog(
-                        webview.SAVE_DIALOG,
+                        save_dlg,
                         directory=init_dir,
                         save_filename=default_name,
                         file_types=("LAKRobo6 Robot Model (*.robot.json)", "JSON Files (*.json)", "All files (*.*)")
@@ -144,8 +145,9 @@ def main():
                 try:
                     init_dir = directory.strip() if directory and Path(directory.strip()).exists() else str(MODELS_DIR.resolve())
                     Path(init_dir).mkdir(parents=True, exist_ok=True)
+                    open_dlg = getattr(getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 10))
                     res = self._window.create_file_dialog(
-                        webview.OPEN_DIALOG,
+                        open_dlg,
                         directory=init_dir,
                         allow_multiple=False,
                         file_types=("LAKRobo6 Robot Model (*.robot.json;*.json)", "All files (*.*)")

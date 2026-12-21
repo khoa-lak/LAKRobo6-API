@@ -160,6 +160,12 @@ class SerialManager:
             self.log("ERR", f"Send error: {str(e)}")
             return False
 
+    def abort_stream(self):
+        """Gracefully stops active program streaming without latching hardware E-STOP."""
+        self.is_streaming = False
+        self._abort_stream_event.set()
+        self.log("WRN", "Program stream stop requested by user.")
+
     def emergency_stop(self):
         self.is_streaming = False
         self.estop_active = True
@@ -210,7 +216,13 @@ class SerialManager:
             with self.lock:
                 self._disconnect_locked(notify=True)
 
-    def stream_program(self, command_lines: list[str], progress_callback=None, ack_timeout_sec: float = 30.0) -> bool:
+    def stream_program(
+        self,
+        command_lines: list[str],
+        progress_callback=None,
+        complete_callback=None,
+        ack_timeout_sec: float = 30.0
+    ) -> bool:
         if not self.is_connected or self.estop_active:
             return False
         if self.is_streaming:
@@ -223,15 +235,42 @@ class SerialManager:
             self.is_streaming = True
             total = len(command_lines)
             aborted = False
+            abort_reason = ""
             try:
                 for idx, cmd in enumerate(command_lines):
                     if self._abort_stream_event.is_set() or not self.is_streaming or not self.is_connected or self.estop_active:
                         aborted = True
+                        abort_reason = "Đã dừng truyền chương trình."
                         self.log("WRN", "Program streaming aborted.")
                         break
 
                     cmd_str = cmd.strip()
                     if not cmd_str or cmd_str.startswith(";"):
+                        continue
+
+                    if progress_callback:
+                        try:
+                            progress_callback(idx, total, cmd_str, "sending")
+                        except Exception:
+                            pass
+
+                    # Local dwell handling for $DWELL,<ms> in case controller doesn't implement $DWELL natively
+                    if cmd_str.upper().startswith("$DWELL,"):
+                        try:
+                            ms = max(0, int(cmd_str.split(",", 1)[1]))
+                        except Exception:
+                            ms = 500
+                        deadline_dw = time.monotonic() + (ms / 1000.0)
+                        while time.monotonic() < deadline_dw:
+                            if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
+                                aborted = True
+                                break
+                            time.sleep(0.03)
+                        if progress_callback and not aborted:
+                            try:
+                                progress_callback(idx + 1, total, cmd_str, "acked")
+                            except Exception:
+                                pass
                         continue
 
                     ack_event = threading.Event()
@@ -250,6 +289,7 @@ class SerialManager:
                         sent = self.send_line(cmd_str)
                         if not sent:
                             aborted = True
+                            abort_reason = f"Không gửi được lệnh: {cmd_str}"
                             self.log("ERR", f"Failed to send command: {cmd_str}")
                             break
 
@@ -258,6 +298,7 @@ class SerialManager:
                         while time.monotonic() < deadline:
                             if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
                                 aborted = True
+                                abort_reason = "Đã hủy trong khi chờ mạch phản hồi."
                                 break
                             if ack_event.wait(timeout=0.1):
                                 got_ack = True
@@ -269,22 +310,32 @@ class SerialManager:
 
                         if err_holder["msg"]:
                             aborted = True
+                            abort_reason = f"Lỗi từ mạch trên lệnh '{cmd_str}': {err_holder['msg']}"
                             self.log("ERR", f"Controller error on '{cmd_str}': {err_holder['msg']} — aborting stream.")
                             break
 
                         if not got_ack:
                             aborted = True
+                            abort_reason = f"Quá thời gian chờ ACK ({ack_timeout_sec:.0f}s) cho lệnh: {cmd_str}"
                             self.log("ERR", f"Timeout waiting for ACK on command: {cmd_str} — aborting stream for safety.")
                             break
                     finally:
                         self._remove_rx_callback(on_rx)
 
                     if progress_callback:
-                        progress_callback(idx + 1, total, cmd_str)
+                        try:
+                            progress_callback(idx + 1, total, cmd_str, "acked")
+                        except Exception:
+                            pass
             finally:
                 self.is_streaming = False
                 status = "aborted" if aborted else "completed"
                 self.log("SYS", f"Program streaming {status}.")
+                if complete_callback:
+                    try:
+                        complete_callback(not aborted, abort_reason)
+                    except Exception:
+                        pass
 
         self.stream_thread = threading.Thread(target=_streamer, daemon=True)
         self.stream_thread.start()

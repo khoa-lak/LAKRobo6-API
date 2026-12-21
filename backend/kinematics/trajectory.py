@@ -1,9 +1,13 @@
 """
-Trajectory Planner for MoveJ, MoveL, MoveC, and Gripper/IO actions.
+Trajectory Planner for MoveJ, MoveL, MoveC (3-point Circular Arc), and Full Program Interpolation.
+Matches active DH table, TCP offset, and sim_home_offsets consistently across Backend & 3D Frontend.
 """
+import math
 import numpy as np
+from . import dh_lakrobo6
 from .forward import forward_kinematics, rpy_deg_to_rotation_matrix, rotation_matrix_to_rpy_deg
-from .inverse import solve_numerical_ik
+from .inverse import solve_numerical_ik, check_joint_limits
+
 
 def slerp_quaternion(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
     dot = float(np.dot(q0, q1))
@@ -27,6 +31,7 @@ def slerp_quaternion(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
     res = (s0 * q0) + (s1 * q1)
     norm = float(np.linalg.norm(res))
     return res / norm if norm > 1e-12 else q0.copy()
+
 
 def rotation_to_quaternion(R: np.ndarray) -> np.ndarray:
     tr = np.trace(R)
@@ -56,6 +61,7 @@ def rotation_to_quaternion(R: np.ndarray) -> np.ndarray:
         qz = 0.25 * S
     return np.array([qw, qx, qy, qz], dtype=np.float64)
 
+
 def quaternion_to_rotation(q: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(q))
     if norm > 1e-12:
@@ -67,73 +73,352 @@ def quaternion_to_rotation(q: np.ndarray) -> np.ndarray:
         [2*x*z - 2*y*w, 2*y*z + 2*x*w, 1 - 2*x*x - 2*y*y]
     ], dtype=np.float64)
 
+
 def quintic_polynomial_profile(t: float) -> float:
-    t = np.clip(t, 0.0, 1.0)
+    t = float(np.clip(t, 0.0, 1.0))
     return 10.0 * (t ** 3) - 15.0 * (t ** 4) + 6.0 * (t ** 5)
+
+
+def compute_circle_3pts(p0: np.ndarray, p_via: np.ndarray, p1: np.ndarray) -> dict | None:
+    """
+    Computes exact 3D circular arc passing through P0 -> P_via -> P1.
+    Returns dict with center, radius, u_axis, v_axis, theta_via, theta_total, or None if collinear/degenerate.
+    """
+    v1 = p_via - p0
+    v2 = p1 - p0
+    cross = np.cross(v1, v2)
+    cross_norm_sq = float(np.dot(cross, cross))
+    if cross_norm_sq < 1e-5:
+        return None  # Collinear or coincident points
+
+    v1_sq = float(np.dot(v1, v1))
+    v2_sq = float(np.dot(v2, v2))
+    # Circumcenter formula in plane of (p0, p_via, p1)
+    center = p0 + np.cross(v1_sq * v2 - v2_sq * v1, cross) / (2.0 * cross_norm_sq)
+    r_vec0 = p0 - center
+    radius = float(np.linalg.norm(r_vec0))
+    if radius < 1e-3 or radius > 50000.0:
+        return None
+
+    normal = cross / math.sqrt(cross_norm_sq)
+    u_axis = r_vec0 / radius
+    v_axis = np.cross(normal, u_axis)
+    v_norm = float(np.linalg.norm(v_axis))
+    if v_norm < 1e-9:
+        return None
+    v_axis = v_axis / v_norm
+
+    def angle_on_circle(pt: np.ndarray) -> float:
+        rv = pt - center
+        ang = math.atan2(float(np.dot(rv, v_axis)), float(np.dot(rv, u_axis)))
+        if ang < 0.0:
+            ang += 2.0 * math.pi
+        return ang
+
+    ang_via = angle_on_circle(p_via)
+    ang_end = angle_on_circle(p1)
+
+    # Ensure sweep goes P0 (0) -> P_via -> P1 in the right direction
+    if ang_via <= ang_end:
+        theta_via = ang_via
+        theta_total = ang_end
+    else:
+        # Reverse sweep direction (CW wrt normal)
+        theta_via = ang_via - 2.0 * math.pi
+        theta_total = ang_end - 2.0 * math.pi
+        if not (theta_total < theta_via < 0.0):
+            v_axis = -v_axis
+            ang_via = angle_on_circle(p_via)
+            ang_end = angle_on_circle(p1)
+            theta_via = ang_via
+            theta_total = ang_end
+
+    if abs(theta_total) < 1e-5:
+        return None
+
+    return {
+        "center": center,
+        "radius": radius,
+        "u_axis": u_axis,
+        "v_axis": v_axis,
+        "theta_via": theta_via,
+        "theta_total": theta_total,
+    }
+
 
 def plan_move_j(
     q_start: list[float],
     q_end: list[float],
-    steps: int = 40,
-    tcp_offset: list[float] = None
+    steps: int = 30,
+    tcp_offset: list[float] | None = None,
+    dh_table: list[dict] | None = None,
+    sim_home_offsets: list[float] | None = None,
+    use_quintic: bool = True,
 ) -> list[dict]:
     steps = max(1, int(steps))
-    q_s = np.array(q_start, dtype=np.float64)
-    q_e = np.array(q_end, dtype=np.float64)
+    q_s = np.array(q_start[:6], dtype=np.float64)
+    q_e = np.array(q_end[:6], dtype=np.float64)
     points = []
     for step in range(steps + 1):
-        s = quintic_polynomial_profile(step / steps)
+        u = step / steps
+        s = quintic_polynomial_profile(u) if use_quintic else u
         q_curr = q_s + s * (q_e - q_s)
         q_list = [round(float(a), 2) for a in q_curr]
-        fk = forward_kinematics(q_list, tcp_offset)
+        fk = forward_kinematics(q_list, tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
+        is_valid, violations = check_joint_limits(q_list)
         points.append({
             "step": step,
-            "t": round(step / steps, 3),
+            "t": round(u, 3),
             "joint_angles": q_list,
             "cartesian": fk["position"],
-            "orientation": fk["orientation"]
+            "orientation": fk["orientation"],
+            "ik_valid": bool(is_valid),
+            "violations": violations,
         })
     return points
+
 
 def plan_move_l(
     p_start: dict, rpy_start: dict,
     p_end: dict, rpy_end: dict,
     seed_q: list[float],
-    steps: int = 40,
-    tcp_offset: list[float] = None
+    steps: int = 30,
+    tcp_offset: list[float] | None = None,
+    dh_table: list[dict] | None = None,
+    sim_home_offsets: list[float] | None = None,
+    use_quintic: bool = True,
 ) -> list[dict]:
-    from .inverse import check_joint_limits
     steps = max(1, int(steps))
-    p0 = np.array([p_start["x"], p_start["y"], p_start["z"]], dtype=np.float64)
-    p1 = np.array([p_end["x"], p_end["y"], p_end["z"]], dtype=np.float64)
+    p0 = np.array([float(p_start.get("x", 0)), float(p_start.get("y", 0)), float(p_start.get("z", 0))], dtype=np.float64)
+    p1 = np.array([float(p_end.get("x", 0)), float(p_end.get("y", 0)), float(p_end.get("z", 0))], dtype=np.float64)
 
-    R0 = rpy_deg_to_rotation_matrix(rpy_start["roll"], rpy_start["pitch"], rpy_start["yaw"])
-    R1 = rpy_deg_to_rotation_matrix(rpy_end["roll"], rpy_end["pitch"], rpy_end["yaw"])
+    R0 = rpy_deg_to_rotation_matrix(float(rpy_start.get("roll", 0)), float(rpy_start.get("pitch", 0)), float(rpy_start.get("yaw", 0)))
+    R1 = rpy_deg_to_rotation_matrix(float(rpy_end.get("roll", 0)), float(rpy_end.get("pitch", 0)), float(rpy_end.get("yaw", 0)))
 
     q0 = rotation_to_quaternion(R0)
     q1 = rotation_to_quaternion(R1)
 
     points = []
-    current_seed = list(seed_q)
+    current_seed = list(seed_q[:6])
 
     for step in range(steps + 1):
-        s = quintic_polynomial_profile(step / steps)
+        u = step / steps
+        s = quintic_polynomial_profile(u) if use_quintic else u
         p_interp = p0 + s * (p1 - p0)
         q_interp = slerp_quaternion(q0, q1, s)
         R_interp = quaternion_to_rotation(q_interp)
         rpy_interp = rotation_matrix_to_rpy_deg(R_interp)
 
-        success, q_sol = solve_numerical_ik(p_interp, R_interp, current_seed, tcp_offset, max_iters=60)
+        success, q_sol = solve_numerical_ik(
+            p_interp, R_interp, current_seed, tcp_offset,
+            max_iters=70, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
+        )
         is_valid, violations = check_joint_limits(q_sol)
         current_seed = q_sol
 
         points.append({
             "step": step,
-            "t": round(step / steps, 3),
+            "t": round(u, 3),
             "joint_angles": [round(float(a), 2) for a in q_sol],
             "cartesian": {"x": round(float(p_interp[0]), 2), "y": round(float(p_interp[1]), 2), "z": round(float(p_interp[2]), 2)},
             "orientation": {"roll": round(rpy_interp[0], 2), "pitch": round(rpy_interp[1], 2), "yaw": round(rpy_interp[2], 2)},
             "ik_valid": bool(success and is_valid),
-            "violations": violations
+            "violations": violations,
         })
     return points
+
+
+def plan_move_c(
+    p_start: dict, rpy_start: dict,
+    p_via: dict, rpy_via: dict | None,
+    p_end: dict, rpy_end: dict,
+    seed_q: list[float],
+    steps: int = 36,
+    tcp_offset: list[float] | None = None,
+    dh_table: list[dict] | None = None,
+    sim_home_offsets: list[float] | None = None,
+    use_quintic: bool = True,
+) -> list[dict]:
+    """
+    Plans a 3-point Circular Arc (MoveC) passing smoothly through P_start -> P_via -> P_end.
+    Falls back gracefully to MoveL if the 3 points are collinear.
+    """
+    steps = max(2, int(steps))
+    p0 = np.array([float(p_start.get("x", 0)), float(p_start.get("y", 0)), float(p_start.get("z", 0))], dtype=np.float64)
+    pm = np.array([float(p_via.get("x", 0)), float(p_via.get("y", 0)), float(p_via.get("z", 0))], dtype=np.float64)
+    p1 = np.array([float(p_end.get("x", 0)), float(p_end.get("y", 0)), float(p_end.get("z", 0))], dtype=np.float64)
+
+    arc = compute_circle_3pts(p0, pm, p1)
+    if arc is None:
+        return plan_move_l(
+            p_start, rpy_start, p_end, rpy_end, seed_q,
+            steps=steps, tcp_offset=tcp_offset, dh_table=dh_table,
+            sim_home_offsets=sim_home_offsets, use_quintic=use_quintic,
+        )
+
+    R0 = rpy_deg_to_rotation_matrix(float(rpy_start.get("roll", 0)), float(rpy_start.get("pitch", 0)), float(rpy_start.get("yaw", 0)))
+    R1 = rpy_deg_to_rotation_matrix(float(rpy_end.get("roll", 0)), float(rpy_end.get("pitch", 0)), float(rpy_end.get("yaw", 0)))
+    q0 = rotation_to_quaternion(R0)
+    q1 = rotation_to_quaternion(R1)
+
+    has_via_rot = isinstance(rpy_via, dict) and all(k in rpy_via for k in ("roll", "pitch", "yaw"))
+    q_via = None
+    s_via = max(0.05, min(0.95, abs(arc["theta_via"] / arc["theta_total"])))
+    if has_via_rot:
+        R_via = rpy_deg_to_rotation_matrix(float(rpy_via["roll"]), float(rpy_via["pitch"]), float(rpy_via["yaw"]))
+        q_via = rotation_to_quaternion(R_via)
+
+    center = arc["center"]
+    radius = arc["radius"]
+    u_axis = arc["u_axis"]
+    v_axis = arc["v_axis"]
+    theta_total = arc["theta_total"]
+
+    points = []
+    current_seed = list(seed_q[:6])
+
+    for step in range(steps + 1):
+        u = step / steps
+        s = quintic_polynomial_profile(u) if use_quintic else u
+        theta = s * theta_total
+        p_interp = center + radius * (math.cos(theta) * u_axis + math.sin(theta) * v_axis)
+
+        if q_via is not None:
+            if s <= s_via:
+                q_interp = slerp_quaternion(q0, q_via, s / s_via)
+            else:
+                q_interp = slerp_quaternion(q_via, q1, (s - s_via) / (1.0 - s_via))
+        else:
+            q_interp = slerp_quaternion(q0, q1, s)
+
+        R_interp = quaternion_to_rotation(q_interp)
+        rpy_interp = rotation_matrix_to_rpy_deg(R_interp)
+
+        success, q_sol = solve_numerical_ik(
+            p_interp, R_interp, current_seed, tcp_offset,
+            max_iters=75, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
+        )
+        is_valid, violations = check_joint_limits(q_sol)
+        current_seed = q_sol
+
+        points.append({
+            "step": step,
+            "t": round(u, 3),
+            "joint_angles": [round(float(a), 2) for a in q_sol],
+            "cartesian": {"x": round(float(p_interp[0]), 2), "y": round(float(p_interp[1]), 2), "z": round(float(p_interp[2]), 2)},
+            "orientation": {"roll": round(rpy_interp[0], 2), "pitch": round(rpy_interp[1], 2), "yaw": round(rpy_interp[2], 2)},
+            "ik_valid": bool(success and is_valid),
+            "violations": violations,
+            "arc_radius_mm": round(radius, 2),
+        })
+    return points
+
+
+def plan_full_program(
+    waypoints: list[dict],
+    steps_per_segment: int = 24,
+    tcp_offset: list[float] | None = None,
+    dh_table: list[dict] | None = None,
+    sim_home_offsets: list[float] | None = None,
+    use_quintic: bool = False,
+) -> dict:
+    """
+    Plans an entire OLP waypoint program (MoveJ, MoveL, MoveC, Gripper, Wait),
+    returning per-segment interpolated joint & Cartesian paths and IK diagnostics.
+    """
+    table = dh_table if dh_table is not None else dh_lakrobo6.get_dh_table_deg()
+    sim_off = sim_home_offsets if sim_home_offsets is not None else dh_lakrobo6.get_sim_home_offsets()
+
+    segments = []
+    ik_errors = []
+    prev_motion_idx = None
+    prev_wp = None
+
+    for idx, wp in enumerate(waypoints):
+        cmd_type = str(wp.get("type", "MoveJ")).upper()
+        if cmd_type not in ("MOVEJ", "MOVEL", "MOVEC"):
+            continue
+        joints = wp.get("joints")
+        if not isinstance(joints, list) or len(joints) < 6:
+            continue
+
+        # Ensure waypoint has accurate cartesian/orientation if missing
+        if not isinstance(wp.get("cartesian"), dict) or not isinstance(wp.get("orientation"), dict):
+            fk = forward_kinematics(joints[:6], tcp_offset, dh_table=table, sim_home_offsets=sim_off)
+            wp = {**wp, "cartesian": fk["position"], "orientation": fk["orientation"]}
+
+        if prev_wp is None:
+            prev_wp = wp
+            prev_motion_idx = idx
+            continue
+
+        if cmd_type == "MOVEL":
+            pts = plan_move_l(
+                prev_wp["cartesian"], prev_wp["orientation"],
+                wp["cartesian"], wp["orientation"],
+                prev_wp["joints"][:6],
+                steps=steps_per_segment,
+                tcp_offset=tcp_offset,
+                dh_table=table,
+                sim_home_offsets=sim_off,
+                use_quintic=use_quintic,
+            )
+        elif cmd_type == "MOVEC":
+            via_pos = wp.get("via")
+            if not isinstance(via_pos, dict):
+                # Default via point: midpoint offset slightly upward (+35mm Z) to form a clear visible arc
+                via_pos = {
+                    "x": 0.5 * (float(prev_wp["cartesian"]["x"]) + float(wp["cartesian"]["x"])),
+                    "y": 0.5 * (float(prev_wp["cartesian"]["y"]) + float(wp["cartesian"]["y"])),
+                    "z": 0.5 * (float(prev_wp["cartesian"]["z"]) + float(wp["cartesian"]["z"])) + 40.0,
+                }
+            pts = plan_move_c(
+                prev_wp["cartesian"], prev_wp["orientation"],
+                via_pos, wp.get("via_orientation"),
+                wp["cartesian"], wp["orientation"],
+                prev_wp["joints"][:6],
+                steps=max(steps_per_segment, 32),
+                tcp_offset=tcp_offset,
+                dh_table=table,
+                sim_home_offsets=sim_off,
+                use_quintic=use_quintic,
+            )
+        else:
+            pts = plan_move_j(
+                prev_wp["joints"][:6],
+                wp["joints"][:6],
+                steps=steps_per_segment,
+                tcp_offset=tcp_offset,
+                dh_table=table,
+                sim_home_offsets=sim_off,
+                use_quintic=use_quintic,
+            )
+
+        bad_pts = [p for p in pts if not p.get("ik_valid", True)]
+        if bad_pts:
+            ik_errors.append({
+                "from_index": prev_motion_idx,
+                "to_index": idx,
+                "type": cmd_type,
+                "failed_steps": len(bad_pts),
+                "sample_violation": bad_pts[0].get("violations", []),
+            })
+
+        segments.append({
+            "from_index": prev_motion_idx,
+            "to_index": idx,
+            "type": cmd_type,
+            "points": pts,
+            "ik_valid": len(bad_pts) == 0,
+        })
+
+        # Seed next segment from final solved joint configuration (keeps MoveL/MoveC continuous)
+        last_q = pts[-1]["joint_angles"] if pts else wp["joints"][:6]
+        prev_wp = {**wp, "joints": last_q}
+        prev_motion_idx = idx
+
+    return {
+        "success": len(ik_errors) == 0,
+        "segments": segments,
+        "ik_errors": ik_errors,
+    }

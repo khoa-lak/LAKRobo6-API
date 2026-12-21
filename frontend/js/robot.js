@@ -17,6 +17,8 @@ class RobotModel {
     this.joints = [0, 0, 0, 0, 0, 0];
     this.simHomeOffsets = [0, 0, 0, 0, 0, 0];
     this.hasCustomSimHome = false;
+    this.robotType = 'articulated_6dof';
+    this.appToHwSign = [-1, 1, -1, 1, -1, 1];
     this.tcpOffset = { x: 0, y: 0, z: 65, roll: 0, pitch: 0, yaw: 0 };
     this.selectedLinkIndex = -1;
     this.showDHJointFrames = false;
@@ -99,18 +101,50 @@ class RobotModel {
   }
 
   /**
-   * Gốc Tọa Độ 2 (Gốc Riêng Của Part - Tâm Vàng):
-   * Hệ trục bàn tay phải khớp 100% với Gốc Cố Định: X (Đỏ: +X), Y (Lục: -Z_three), Z (Lam: +Y_three)
+   * Gốc Tọa Độ Riêng Của Part Đang Chọn (🟡 Tâm Vàng):
+   * - Khi Gizmo (Kéo + Xoay) đang hiện: chỉ vẽ Tâm Cầu Vàng + Vòng Hào Quang Vàng (để KHÔNG vẽ trùng mũi tên thứ 2 chồng lên mũi tên của Gizmo!).
+   * - Khi người dùng bấm "Ẩn" Gizmo: mới hiện 3 tia trục chuẩn Đỏ (X) / Lục (Y) / Lam (Z) mảnh tại tâm Part.
    */
   createPartOriginFrame() {
-    const group = this.createRoboticsAxesHelper(95);
+    const group = new THREE.Group();
+
     const centerDot = new THREE.Mesh(
-      new THREE.SphereGeometry(5.5, 14, 14),
-      new THREE.MeshBasicMaterial({ color: 0xffd740 })
+      new THREE.SphereGeometry(5.8, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, depthTest: false, transparent: true })
     );
-    group.add(centerDot);
+    centerDot.renderOrder = 992;
+
+    const goldRing = new THREE.Mesh(
+      new THREE.RingGeometry(11, 14.5, 28),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide, depthTest: false, transparent: true })
+    );
+    goldRing.rotation.x = -Math.PI / 2;
+    goldRing.renderOrder = 991;
+
+    // Fallback thin axes (ONLY shown when Gizmo is explicitly set to 'hide', using identical Red/Green/Blue colors)
+    const fallbackAxes = this.createRoboticsAxesHelper(85);
+    fallbackAxes.name = 'FallbackPartAxes';
+    fallbackAxes.visible = false;
+    fallbackAxes.traverse((c) => {
+      if (c.material) {
+        c.material.depthTest = false;
+        c.material.transparent = true;
+        c.renderOrder = 990;
+      }
+    });
+
+    group.add(centerDot, goldRing, fallbackAxes);
+    group.userData.fallbackAxes = fallbackAxes;
+    group.traverse((c) => { c.userData.ignoreMeasure = true; });
     group.visible = false;
     return group;
+  }
+
+  setPartFallbackAxesVisible(visible) {
+    for (let i = 0; i <= 6; i++) {
+      const fb = this.partOriginFrames[i]?.userData?.fallbackAxes;
+      if (fb) fb.visible = !!visible;
+    }
   }
 
   buildHierarchy() {
@@ -180,6 +214,7 @@ class RobotModel {
     this.flangeNode.add(this.tcpTarget);
 
     this.tcpAxes = this.createRoboticsAxesHelper(55);
+    this.tcpAxes.visible = false; // Only shown in Control tab when no Part is selected
     this.tcpTarget.add(this.tcpAxes);
 
     this.toolMesh = this.createDefaultToolMesh();
@@ -202,6 +237,7 @@ class RobotModel {
 
   selectPart(linkIndex) {
     this.selectedLinkIndex = linkIndex;
+    const hasPart = (linkIndex >= 0 && linkIndex <= 6);
     for (let i = 0; i <= 6; i++) {
       const isSelected = (i === linkIndex);
       if (this.linkMaterials[i]) {
@@ -209,9 +245,18 @@ class RobotModel {
           this._collidingLinks?.has(i) ? 0x991b1b : (isSelected ? 0x004d66 : 0x000000)
         );
       }
+      // Strict rule: ONLY the selected Part's origin frame is visible!
       if (this.partOriginFrames[i]) {
         this.partOriginFrames[i].visible = isSelected;
       }
+      if (this.dhJointAxes[i]) {
+        this.dhJointAxes[i].visible = hasPart ? false : !!this.showDHJointFrames;
+      }
+    }
+    // Hide TCP origin frame whenever a Part is selected so ONLY Fixed Origin + Selected Part Origin show
+    if (this.tcpAxes) {
+      const inControlTab = (typeof window !== 'undefined' && window.app?.activeWorkspace === 'ws-control');
+      this.tcpAxes.visible = !hasPart && inControlTab;
     }
   }
 

@@ -58,6 +58,24 @@ def _prepare_obstacles(obstacles: list[dict]) -> list[dict]:
         obs_type = str(obs.get("type") or "stl").lower()
         name = str(obs.get("name") or f"Vật cản {idx + 1}")
 
+        if obs_type == "obb" and obs.get("center") and obs.get("half_extents") and obs.get("axes"):
+            center = np.array([float(v) for v in obs["center"][:3]], dtype=np.float64)
+            half_ext = np.array([max(1.0, float(v)) for v in obs["half_extents"][:3]], dtype=np.float64)
+            axes = np.array([[float(c) for c in row[:3]] for row in obs["axes"][:3]], dtype=np.float64)
+            b_min = [float(v) for v in (obs.get("min") or (center - np.sum(np.abs(axes) * half_ext[:, None], axis=0)))]
+            b_max = [float(v) for v in (obs.get("max") or (center + np.sum(np.abs(axes) * half_ext[:, None], axis=0)))]
+            prepared.append({
+                "_prepared": True,
+                "name": name,
+                "type": "obb",
+                "center": center,
+                "half_ext": half_ext,
+                "axes": axes,  # rows are local X, Y, Z unit axes in Robotics world coords
+                "min": b_min,
+                "max": b_max,
+            })
+            continue
+
         if obs_type == "cylinder":
             center = obs.get("center") or [0.0, 0.0, 0.0]
             cx, cy = float(center[0]), float(center[1])
@@ -152,6 +170,15 @@ def _points_to_cylinder_dist(pts_arr: np.ndarray, obs: dict) -> np.ndarray:
     return np.hypot(dr_out, dz_out)
 
 
+def _points_to_obb_dist(pts_arr: np.ndarray, obs: dict) -> np.ndarray:
+    """Exact Euclidean distance from M points (M,3) to a 3D Oriented Bounding Box (OBB)."""
+    rel = pts_arr - obs["center"][None, :]
+    # Project onto OBB's 3 orthonormal axes (3, 3) -> local coords (M, 3)
+    local = rel @ obs["axes"].T
+    outside = np.maximum(np.abs(local) - obs["half_ext"][None, :], 0.0)
+    return np.linalg.norm(outside, axis=1)
+
+
 def check_configuration_collision(
     joints_deg: list[float],
     dh_table: list[dict],
@@ -195,11 +222,57 @@ def check_configuration_collision(
                     "clearance_mm": round(clr, 1),
                 })
 
+    # 1b. Self-collision check: Wrist/Flange/TCP (pts[5..7]) against Base Column (P0 -> P1)
+    p0_base = pts[0]
+    p1_shoulder = pts[1]
+    base_h = max(30.0, float(p1_shoulder[2]))
+    base_col_r = float(link_radii[0]) if (link_radii and len(link_radii) > 0) else 38.0
+    for k in range(5, len(pts)):
+        pk = pts[k]
+        if pk[2] <= base_h + 18.0:
+            radial_d = float(np.hypot(pk[0] - p0_base[0], pk[1] - p0_base[1]))
+            distal_r = float(link_radii[min(k, len(link_radii) - 1)]) if link_radii else 22.0
+            self_clr = radial_d - (base_col_r + distal_r * 0.65)
+            if self_clr < min_clearance:
+                min_clearance = self_clr
+            if self_clr < 0.0:
+                link_idx = min(k, 7)
+                colliding_links.add(link_idx)
+                colliding_obstacles.add("Thân Đế Robot (Tự va chạm)")
+                if collect_details:
+                    hits.append({
+                        "link": link_idx,
+                        "link_name": LINK_NAMES[link_idx] if link_idx < len(LINK_NAMES) else f"Link {link_idx}",
+                        "obstacle": "Thân Đế Robot (Tự va chạm)",
+                        "point": [round(float(v), 1) for v in pk],
+                        "clearance_mm": round(self_clr, 1),
+                    })
+
     # 2. Obstacle checks
     if obstacles:
         prepared = _prepare_obstacles(obstacles)
         for obs in prepared:
-            if obs["type"] == "cylinder":
+            if obs["type"] == "obb":
+                dists = _points_to_obb_dist(pts_arr, obs)
+                clearances = dists - rad_arr - safety_margin_mm
+                idx_min = int(np.argmin(clearances))
+                obs_clr = float(clearances[idx_min])
+                if obs_clr < min_clearance:
+                    min_clearance = obs_clr
+                if obs_clr < 0.0:
+                    for bi in np.where(clearances < 0.0)[0]:
+                        colliding_links.add(int(link_arr[bi]))
+                    colliding_obstacles.add(obs["name"])
+                    if collect_details:
+                        link_idx = int(link_arr[idx_min])
+                        hits.append({
+                            "link": link_idx,
+                            "link_name": LINK_NAMES[link_idx] if link_idx < len(LINK_NAMES) else f"Link {link_idx}",
+                            "obstacle": obs["name"],
+                            "point": [round(float(v), 1) for v in pts_arr[idx_min]],
+                            "clearance_mm": round(obs_clr, 1),
+                        })
+            elif obs["type"] == "cylinder":
                 dists = _points_to_cylinder_dist(pts_arr, obs)
                 clearances = dists - rad_arr - safety_margin_mm
                 idx_min = int(np.argmin(clearances))
@@ -376,23 +449,62 @@ def check_trajectory_collision(
             "message": "Va chạm tại điểm #1!" if res["colliding"] else "Điểm #1 an toàn.",
         }
 
+    from .trajectory import plan_move_l, plan_move_c
+    from .forward import forward_kinematics
+
     for k in range(len(motion_items) - 1):
         idx_a, wp_a = motion_items[k]
         idx_b, wp_b = motion_items[k + 1]
         qa = np.array(wp_a["joints"][:6], dtype=np.float64)
         qb = np.array(wp_b["joints"][:6], dtype=np.float64)
-        max_diff = float(np.max(np.abs(qb - qa)))
-        steps = max(2, int(math.ceil(max_diff / step_deg)) + 1)
+        cmd_b = str(wp_b.get("type", "MoveJ")).upper()
+
+        # Generate true joint samples matching MoveJ, MoveL, or MoveC!
+        if cmd_b in ("MOVEL", "MOVEC"):
+            fk_a = forward_kinematics(qa.tolist(), tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
+            fk_b = forward_kinematics(qb.tolist(), tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
+            pa = wp_a.get("cartesian") or fk_a["position"]
+            oa = wp_a.get("orientation") or fk_a["orientation"]
+            pb = wp_b.get("cartesian") or fk_b["position"]
+            ob = wp_b.get("orientation") or fk_b["orientation"]
+            cart_dist = float(np.linalg.norm([
+                float(pb.get("x", 0)) - float(pa.get("x", 0)),
+                float(pb.get("y", 0)) - float(pa.get("y", 0)),
+                float(pb.get("z", 0)) - float(pa.get("z", 0)),
+            ]))
+            n_cart_steps = max(8, min(48, int(math.ceil(cart_dist / 12.0))))
+            if cmd_b == "MOVEL":
+                interp_pts = plan_move_l(
+                    pa, oa, pb, ob, qa.tolist(),
+                    steps=n_cart_steps, tcp_offset=tcp_offset,
+                    dh_table=dh_table, sim_home_offsets=sim_home_offsets, use_quintic=False,
+                )
+            else:
+                via = wp_b.get("via") or {
+                    "x": 0.5 * (float(pa.get("x", 0)) + float(pb.get("x", 0))),
+                    "y": 0.5 * (float(pa.get("y", 0)) + float(pb.get("y", 0))),
+                    "z": 0.5 * (float(pa.get("z", 0)) + float(pb.get("z", 0))) + 40.0,
+                }
+                interp_pts = plan_move_c(
+                    pa, oa, via, wp_b.get("via_orientation"), pb, ob, qa.tolist(),
+                    steps=max(12, n_cart_steps), tcp_offset=tcp_offset,
+                    dh_table=dh_table, sim_home_offsets=sim_home_offsets, use_quintic=False,
+                )
+            sample_qs = [pt["joint_angles"] for pt in interp_pts]
+        else:
+            max_diff = float(np.max(np.abs(qb - qa)))
+            steps = max(2, int(math.ceil(max_diff / step_deg)) + 1)
+            sample_qs = [(qa + (s / (steps - 1)) * (qb - qa)).tolist() for s in range(steps)]
 
         seg_min_clr = float("inf")
         seg_links: set[int] = set()
         seg_obs: set[str] = set()
         seg_hits: list[dict] = []
         hit_t = None
+        n_samples = max(1, len(sample_qs))
 
-        for s in range(steps):
-            t = s / (steps - 1)
-            q = (qa + t * (qb - qa)).tolist()
+        for s, q in enumerate(sample_qs):
+            t = s / max(1, n_samples - 1)
             res = check_configuration_collision(
                 q, dh_table, prepared, tcp_offset,
                 safety_margin_mm, link_radii, floor_z_mm, sim_home_offsets,

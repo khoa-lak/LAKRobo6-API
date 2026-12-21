@@ -1,5 +1,6 @@
 /**
- * Trajectory Programming & 3D Simulation Player (LAKRobo6-API)
+ * Trajectory Programming, Drag-and-Drop Waypoint Sorting, MoveJ / MoveL / MoveC (3-Point Arc),
+ * and Safe Interlocked 3D Simulation / Hardware Execution (LAKRobo6-API v3.2)
  */
 class TrajectoryManager {
   constructor(robot, wsClient) {
@@ -8,7 +9,12 @@ class TrajectoryManager {
     this.waypoints = [];
     this.savedTrajectories = [];
     this.isPlaying = false;
+    this.isHardwareStreaming = false;
     this.previewGroup = null;
+    this.editingIndex = -1;
+    this.dragSrcIndex = -1;
+    this._previewReqSeq = 0;
+    this.lastPlannedSegments = [];
 
     this.setupUI();
   }
@@ -16,17 +22,30 @@ class TrajectoryManager {
   setupUI() {
     document.getElementById('btn-add-movej').onclick = () => this.addWaypoint('MoveJ');
     document.getElementById('btn-add-movel').onclick = () => this.addWaypoint('MoveL');
+    const btnAddMoveC = document.getElementById('btn-add-movec');
+    if (btnAddMoveC) btnAddMoveC.onclick = () => this.addWaypoint('MoveC');
+
     document.getElementById('btn-add-gripper-open').onclick = () => this.addGripperWaypoint('OPEN');
     document.getElementById('btn-add-gripper-close').onclick = () => this.addGripperWaypoint('CLOSE');
     document.getElementById('btn-add-wait').onclick = () => this.addWaitWaypoint(500);
 
+    const btnGuide = document.getElementById('btn-motion-guide');
+    const guideBox = document.getElementById('motion-guide-box');
+    if (btnGuide && guideBox) {
+      btnGuide.onclick = (e) => {
+        e.stopPropagation();
+        guideBox.style.display = guideBox.style.display === 'none' ? 'block' : 'none';
+      };
+    }
+
     document.getElementById('btn-clear-waypoints').onclick = () => {
       if (this.isPlaying) {
-        alert("Không thể xóa kịch bản khi robot đang chạy!");
+        window.app?.toast?.('Không thể xóa kịch bản khi robot đang chạy!', 'warning');
         return;
       }
-      if (confirm("Bạn có chắc muốn xóa toàn bộ kịch bản không?")) {
+      if (confirm('Bạn có chắc muốn xóa toàn bộ kịch bản không?')) {
         this.waypoints = [];
+        this.editingIndex = -1;
         this.updateListUI();
       }
     };
@@ -36,14 +55,11 @@ class TrajectoryManager {
     if (btnPlayReal) btnPlayReal.onclick = () => this.toggleSimulation(true);
     document.getElementById('btn-export-gcode').onclick = () => this.exportGCodeFile();
     document.getElementById('btn-stream-usb').onclick = () => this.streamToUSB();
+
     const btnCheckCol = document.getElementById('btn-check-collision');
-    if (btnCheckCol) {
-      btnCheckCol.onclick = () => this.checkTrajectoryCollisionsUI();
-    }
+    if (btnCheckCol) btnCheckCol.onclick = () => this.checkTrajectoryCollisionsUI();
     const btnAvoid = document.getElementById('btn-auto-avoid');
-    if (btnAvoid) {
-      btnAvoid.onclick = () => this.autoAvoidObstacles();
-    }
+    if (btnAvoid) btnAvoid.onclick = () => this.autoAvoidObstacles();
 
     const btnSaveTraj = document.getElementById('btn-save-trajectory');
     if (btnSaveTraj) btnSaveTraj.onclick = () => this.saveNamedTrajectory();
@@ -60,7 +76,7 @@ class TrajectoryManager {
         try {
           await navigator.clipboard.writeText(txt);
           btnCopyGcode.innerText = '✅ Đã copy';
-          setTimeout(() => { btnCopyGcode.innerText = '📋 Copy'; }, 1500);
+          setTimeout(() => { btnCopyGcode.innerText = 'Copy'; }, 1500);
         } catch (_) {
           document.getElementById('generated-code-text')?.select();
           document.execCommand('copy');
@@ -142,40 +158,160 @@ class TrajectoryManager {
     }
   }
 
-  addWaypoint(type) {
+  _computeDefaultViaPoint(endCart, insertAfterIdx = -1) {
+    // Find previous motion waypoint before this MoveC
+    const searchUpTo = insertAfterIdx >= 0 ? insertAfterIdx : (this.waypoints.length - 1);
+    let prevCart = null;
+    for (let i = searchUpTo; i >= 0; i--) {
+      if (this.waypoints[i]?.cartesian) {
+        prevCart = this.waypoints[i].cartesian;
+        break;
+      }
+    }
+    if (!prevCart) {
+      return { x: Math.round(endCart.x), y: Math.round(endCart.y), z: Math.round(endCart.z + 45) };
+    }
+    const mx = 0.5 * (prevCart.x + endCart.x);
+    const my = 0.5 * (prevCart.y + endCart.y);
+    const mz = 0.5 * (prevCart.z + endCart.z);
+    const dx = endCart.x - prevCart.x;
+    const dy = endCart.y - prevCart.y;
+    const xyLen = Math.hypot(dx, dy);
+    // Offset perpendicular in XY or upward in Z so the 3 points form a smooth non-collinear arc immediately
+    const offZ = 40;
+    const offX = xyLen > 10 ? (-dy / xyLen) * 25 : 25;
+    const offY = xyLen > 10 ? (dx / xyLen) * 25 : 0;
+    return {
+      x: Math.round((mx + offX) * 10) / 10,
+      y: Math.round((my + offY) * 10) / 10,
+      z: Math.round((mz + offZ) * 10) / 10
+    };
+  }
+
+  addWaypoint(type, insertAfterIdx = -1) {
     const tcp = this.robot.getTCPWorldPose();
     const joints = [...this.robot.joints];
     const defaultSpeed = window.serialUI?.getMotorSettings?.().speed || 100;
-    
+
     const wp = {
-      id: Date.now(),
+      id: Date.now() + Math.floor(Math.random() * 1000),
       type: type,
       joints: joints,
       cartesian: { x: tcp.x, y: tcp.y, z: tcp.z },
       orientation: { roll: tcp.roll, pitch: tcp.pitch, yaw: tcp.yaw },
-      speed: defaultSpeed
+      speed: defaultSpeed,
+      comment: ''
     };
 
-    this.waypoints.push(wp);
+    if (type === 'MoveC') {
+      wp.via = this._computeDefaultViaPoint(wp.cartesian, insertAfterIdx);
+      this.editingIndex = insertAfterIdx >= 0 ? insertAfterIdx + 1 : this.waypoints.length;
+      window.app?.toast?.('⌒ Đã thêm MoveC — bạn có thể chỉnh điểm uốn Via (hoặc đưa robot tới đỉnh cung rồi bấm "Lấy TCP làm Via")', 'info', 3800);
+    }
+
+    if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
+      this.waypoints.splice(insertAfterIdx + 1, 0, wp);
+    } else {
+      this.waypoints.push(wp);
+    }
     this.updateListUI();
   }
 
-  addGripperWaypoint(state) {
-    this.waypoints.push({
-      id: Date.now(),
+  addGripperWaypoint(state, insertAfterIdx = -1) {
+    const wp = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
       type: 'Gripper',
       state: state,
-      pin: 1
-    });
+      pin: 1,
+      comment: ''
+    };
+    if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
+      this.waypoints.splice(insertAfterIdx + 1, 0, wp);
+    } else {
+      this.waypoints.push(wp);
+    }
     this.updateListUI();
   }
 
-  addWaitWaypoint(ms) {
-    this.waypoints.push({
-      id: Date.now(),
+  addWaitWaypoint(ms, insertAfterIdx = -1) {
+    const wp = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
       type: 'Wait',
-      delay_ms: ms
-    });
+      delay_ms: ms,
+      comment: ''
+    };
+    if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
+      this.waypoints.splice(insertAfterIdx + 1, 0, wp);
+    } else {
+      this.waypoints.push(wp);
+    }
+    this.updateListUI();
+  }
+
+  /* --------- Reorder, Touch-Up & Edit Waypoints --------- */
+  moveWaypoint(fromIdx, toIdx) {
+    if (this.isPlaying) return;
+    if (fromIdx < 0 || fromIdx >= this.waypoints.length || toIdx < 0 || toIdx >= this.waypoints.length || fromIdx === toIdx) {
+      return;
+    }
+    const [moved] = this.waypoints.splice(fromIdx, 1);
+    this.waypoints.splice(toIdx, 0, moved);
+    if (this.editingIndex === fromIdx) {
+      this.editingIndex = toIdx;
+    } else if (this.editingIndex >= 0) {
+      this.editingIndex = -1;
+    }
+    this.updateListUI();
+  }
+
+  touchUpWaypoint(idx) {
+    if (this.isPlaying) return;
+    const wp = this.waypoints[idx];
+    if (!wp || !Array.isArray(wp.joints)) return;
+    const tcp = this.robot.getTCPWorldPose();
+    wp.joints = [...this.robot.joints];
+    wp.cartesian = { x: tcp.x, y: tcp.y, z: tcp.z };
+    wp.orientation = { roll: tcp.roll, pitch: tcp.pitch, yaw: tcp.yaw };
+    delete wp.auto_avoid;
+    this.updateListUI();
+    window.app?.toast?.(`⟳ Đã cập nhật điểm #${idx + 1} theo vị trí 3D hiện tại`, 'success', 2000);
+  }
+
+  captureCurrentTCPAsVia(idx) {
+    const wp = this.waypoints[idx];
+    if (!wp) return;
+    const tcp = this.robot.getTCPWorldPose();
+    wp.type = 'MoveC';
+    wp.via = { x: tcp.x, y: tcp.y, z: tcp.z };
+    wp.via_orientation = { roll: tcp.roll, pitch: tcp.pitch, yaw: tcp.yaw };
+    this.updateListUI();
+    window.app?.toast?.(`🎯 Đã lấy TCP (${tcp.x}, ${tcp.y}, ${tcp.z}) làm điểm uốn Via cho #${idx + 1}`, 'success', 2400);
+  }
+
+  toggleEditDrawer(idx) {
+    this.editingIndex = (this.editingIndex === idx) ? -1 : idx;
+    this.updateListUI(false);
+  }
+
+  goToWaypoint(idx) {
+    const wp = this.waypoints[idx];
+    if (wp && wp.joints) {
+      window.app.setJointsFromExternal(wp.joints);
+      // Only move real robot on 📍 click if user explicitly enabled BOTH Live Mode AND continuous Live Jog!
+      if (window.app?.isLiveModeActive?.() && document.getElementById('chk-sync-hw-jog')?.checked) {
+        window.serialUI?.sendJointJog?.(wp.joints, false);
+      }
+    }
+  }
+
+  deleteWaypoint(idx) {
+    if (this.isPlaying) {
+      window.app?.toast?.('Vui lòng dừng chạy trước khi xóa điểm!', 'warning');
+      return;
+    }
+    this.waypoints.splice(idx, 1);
+    if (this.editingIndex === idx) this.editingIndex = -1;
+    else if (this.editingIndex > idx) this.editingIndex--;
     this.updateListUI();
   }
 
@@ -202,6 +338,7 @@ class TrajectoryManager {
         this.savedTrajectories = [];
       }
     }
+    this.editingIndex = -1;
     this.refreshSavedTrajectoriesUI();
     this.updateListUI(false);
   }
@@ -239,13 +376,13 @@ class TrajectoryManager {
 
   saveNamedTrajectory() {
     if (this.waypoints.length === 0) {
-      alert("Kịch bản hiện tại đang trống! Hãy thêm điểm trước khi lưu.");
+      window.app?.toast?.('Kịch bản hiện tại đang trống! Hãy thêm điểm trước khi lưu.', 'warning');
       return;
     }
     const sel = document.getElementById('saved-trajectory-select');
     const existing = this.savedTrajectories.find(t => t.id === sel?.value);
     const defaultName = existing ? existing.name : `Quỹ đạo ${this.savedTrajectories.length + 1}`;
-    const name = prompt("Nhập tên quỹ đạo để lưu trữ cho những lần mở sau:", defaultName);
+    const name = prompt('Nhập tên quỹ đạo để lưu trữ:', defaultName);
     if (!name || !name.trim()) return;
 
     const cleanName = name.trim();
@@ -267,17 +404,18 @@ class TrajectoryManager {
     }
     this.persistWaypoints();
     this.refreshSavedTrajectoriesUI(targetId);
-    alert(`✅ Đã lưu quỹ đạo "${cleanName}" (${copyWps.length} điểm)!`);
+    window.app?.toast?.(`💾 Đã lưu quỹ đạo "${cleanName}" (${copyWps.length} điểm)`, 'success');
   }
 
   loadNamedTrajectory() {
     const sel = document.getElementById('saved-trajectory-select');
     const item = this.savedTrajectories.find(t => t.id === sel?.value);
     if (!item) {
-      alert("Vui lòng chọn 1 quỹ đạo trong danh sách để mở!");
+      window.app?.toast?.('Vui lòng chọn 1 quỹ đạo trong danh sách để mở!', 'warning');
       return;
     }
     this.waypoints = JSON.parse(JSON.stringify(item.waypoints || []));
+    this.editingIndex = -1;
     this.updateListUI(true);
     this.generateAndShowCodePreview();
   }
@@ -286,7 +424,7 @@ class TrajectoryManager {
     const sel = document.getElementById('saved-trajectory-select');
     const idx = this.savedTrajectories.findIndex(t => t.id === sel?.value);
     if (idx < 0) {
-      alert("Vui lòng chọn 1 quỹ đạo cần xóa!");
+      window.app?.toast?.('Vui lòng chọn 1 quỹ đạo cần xóa!', 'warning');
       return;
     }
     const name = this.savedTrajectories[idx].name;
@@ -324,169 +462,482 @@ class TrajectoryManager {
     }
   }
 
-  renderTrajectoryPreview3D() {
+  _getTcpOffsetArray() {
+    const t = this.robot.tcpOffset || {};
+    return [t.x || 0, t.y || 0, t.z || 0, t.roll || 0, t.pitch || 0, t.yaw || 0];
+  }
+
+  async _fetchPlannedProgram(stepsPerSeg = 22) {
+    const res = await fetch('/api/plan_trajectory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        waypoints: this.waypoints,
+        steps_per_segment: stepsPerSeg,
+        tcp_offset: this._getTcpOffsetArray(),
+        dh_table: this.robot.dhTable,
+        sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
+        use_quintic: false
+      })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  }
+
+  /* --------- True 3D Trajectory Preview (Color-coded MoveJ / MoveL / MoveC + Via Markers) --------- */
+  async renderTrajectoryPreview3D() {
     const scene = this.robot?.scene;
     if (!scene || typeof THREE === 'undefined') return;
 
-    if (this.previewGroup) {
-      scene.remove(this.previewGroup);
-      this.previewGroup.traverse((c) => {
-        if (c.geometry) c.geometry.dispose();
-        if (c.material) c.material.dispose();
-      });
-      this.previewGroup = null;
-    }
+    const clearOld = () => {
+      if (this.previewGroup) {
+        scene.remove(this.previewGroup);
+        this.previewGroup.traverse((c) => {
+          if (c.geometry) c.geometry.dispose();
+          if (c.material) c.material.dispose();
+        });
+        this.previewGroup = null;
+      }
+    };
 
     const motionWps = this.waypoints.filter(w => Array.isArray(w.joints));
-    if (motionWps.length === 0) return;
+    if (motionWps.length === 0) {
+      clearOld();
+      this.lastPlannedSegments = [];
+      return;
+    }
 
+    const reqId = ++this._previewReqSeq;
+    const toThree = (p) => new THREE.Vector3(p.x || 0, p.z || 0, -(p.y || 0));
+
+    let planned = null;
+    if (motionWps.length >= 2) {
+      try {
+        planned = await this._fetchPlannedProgram(22);
+      } catch (_) {
+        planned = null;
+      }
+    }
+    if (reqId !== this._previewReqSeq) return; // Superseded by newer edit
+
+    clearOld();
     const group = new THREE.Group();
     group.name = 'TrajectoryPreview3D';
 
-    const savedJoints = [...this.robot.joints];
-    const tmpVec = new THREE.Vector3();
-    const pathPts = [];
-    const hasAvoidance = motionWps.some(w => this.isAutoAvoidWaypoint(w));
-
-    for (let i = 0; i < motionWps.length; i++) {
-      const wp = motionWps[i];
-      this.robot.setJointAngles(wp.joints);
-      this.robot.tcpTarget.getWorldPosition(tmpVec);
-      const wpPos = tmpVec.clone();
-
-      // Add waypoint sphere marker
+    // Draw waypoint spheres & MoveC Via markers
+    this.waypoints.forEach((wp) => {
+      if (!Array.isArray(wp.joints)) return;
+      let pos = wp.cartesian ? toThree(wp.cartesian) : null;
+      if (!pos) {
+        const saved = [...this.robot.joints];
+        this.robot.setJointAngles(wp.joints);
+        pos = new THREE.Vector3();
+        this.robot.tcpTarget.getWorldPosition(pos);
+        this.robot.setJointAngles(saved);
+      }
       const isAvoid = this.isAutoAvoidWaypoint(wp);
-      const markerGeo = new THREE.SphereGeometry(isAvoid ? 5.5 : 4.5, 10, 10);
-      const markerMat = new THREE.MeshBasicMaterial({ color: isAvoid ? 0xfbbf24 : 0x22c55e });
-      const marker = new THREE.Mesh(markerGeo, markerMat);
-      marker.position.copy(wpPos);
+      const tUpper = String(wp.type || 'MoveJ').toUpperCase();
+      const color = isAvoid ? 0xfbbf24 : (tUpper === 'MOVEC' ? 0xc084fc : (tUpper === 'MOVEL' ? 0x34d399 : 0x38bdf8));
+      const marker = new THREE.Mesh(
+        new THREE.SphereGeometry(isAvoid ? 5.5 : 4.8, 12, 12),
+        new THREE.MeshBasicMaterial({ color })
+      );
+      marker.position.copy(pos);
       group.add(marker);
 
-      if (i === 0) {
-        pathPts.push(wpPos);
-      } else {
-        const prevQ = motionWps[i - 1].joints;
-        const nextQ = wp.joints;
-        const steps = 12;
-        for (let s = 1; s <= steps; s++) {
-          const t = s / steps;
-          const interp = prevQ.map((q, j) => q + t * (nextQ[j] - q));
-          this.robot.setJointAngles(interp);
-          this.robot.tcpTarget.getWorldPosition(tmpVec);
-          pathPts.push(tmpVec.clone());
-        }
+      if (tUpper === 'MOVEC' && wp.via) {
+        const viaVec = toThree(wp.via);
+        // Purple octahedron/diamond marker for MoveC Via point
+        const viaMarker = new THREE.Mesh(
+          new THREE.OctahedronGeometry(6.0, 0),
+          new THREE.MeshBasicMaterial({ color: 0xe879f9 })
+        );
+        viaMarker.position.copy(viaVec);
+        group.add(viaMarker);
       }
-    }
+    });
 
-    this.robot.setJointAngles(savedJoints);
-
-    if (pathPts.length >= 2) {
-      const lineGeo = new THREE.BufferGeometry().setFromPoints(pathPts);
-      const lineMat = new THREE.LineBasicMaterial({
-        color: hasAvoidance ? 0xfbbf24 : 0x38bdf8,
-        linewidth: 2
+    // Draw exact per-segment curves (MoveJ = blue/amber, MoveL = green straight line, MoveC = purple circular arc)
+    if (planned && Array.isArray(planned.segments) && planned.segments.length > 0) {
+      this.lastPlannedSegments = planned.segments;
+      planned.segments.forEach((seg) => {
+        const pts = (seg.points || []).map(pt => toThree(pt.cartesian));
+        if (pts.length < 2) return;
+        const dstWp = this.waypoints[seg.to_index];
+        const isAvoid = this.isAutoAvoidWaypoint(dstWp);
+        const segType = String(seg.type || 'MOVEJ').toUpperCase();
+        const lineColor = !seg.ik_valid
+          ? 0xef4444
+          : (isAvoid ? 0xfbbf24 : (segType === 'MOVEC' ? 0xc084fc : (segType === 'MOVEL' ? 0x34d399 : 0x38bdf8)));
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+        const lineMat = new THREE.LineBasicMaterial({ color: lineColor, linewidth: 2 });
+        group.add(new THREE.Line(lineGeo, lineMat));
       });
-      group.add(new THREE.Line(lineGeo, lineMat));
+
+      if (Array.isArray(planned.ik_errors) && planned.ik_errors.length > 0) {
+        const e0 = planned.ik_errors[0];
+        this.showCollisionReport(
+          'warn',
+          `⚠️ Đoạn <b>#${e0.from_index + 1} → #${e0.to_index + 1} (${e0.type})</b> có ${e0.failed_steps} điểm trung gian vượt giới hạn khớp/tầm với (đã tô đỏ trên 3D).`
+        );
+      }
     }
 
     scene.add(group);
     this.previewGroup = group;
   }
 
+  /* --------- Drag-Sortable & Inline-Editable Waypoint List UI --------- */
   updateListUI(shouldPersist = true) {
     const container = document.getElementById('waypoint-list');
-    document.getElementById('waypoint-count').innerText = `${this.waypoints.length} Điểm`;
+    const countLbl = document.getElementById('waypoint-count');
+    if (countLbl) countLbl.innerText = `${this.waypoints.length} Điểm`;
 
     if (shouldPersist) {
       this.persistWaypoints();
     }
     this.renderTrajectoryPreview3D();
 
+    if (!container) return;
     if (this.waypoints.length === 0) {
-      container.innerHTML = '<div style="color: var(--text-dim); text-align: center; padding: 16px;">Chưa có điểm nào trong kịch bản.</div>';
+      container.innerHTML = '<div style="color: var(--text-dim); text-align: center; padding: 16px;">Chưa có điểm nào. Đưa robot tới vị trí cần dạy rồi bấm +MoveJ / +MoveL / +MoveC.</div>';
       return;
     }
 
-    container.innerHTML = this.waypoints.map((wp, idx) => {
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    container.innerHTML = '';
+
+    this.waypoints.forEach((wp, idx) => {
+      const card = document.createElement('div');
+      card.className = 'waypoint-card waypoint-item';
+      card.id = `wp-item-${idx}`;
+      card.draggable = !this.isPlaying;
+
       let badgeClass = 'type-movej';
       let infoText = '';
+      const tUpper = String(wp.type || 'MoveJ').toUpperCase();
 
-      if (wp.type === 'MoveJ') {
+      if (tUpper === 'MOVEJ') {
         badgeClass = 'type-movej';
-        infoText = `J1:${wp.joints[0]}° J2:${wp.joints[1]}°...`;
-      } else if (wp.type === 'MoveL') {
+        infoText = `J1:${Number(wp.joints[0]).toFixed(0)}° J2:${Number(wp.joints[1]).toFixed(0)}° J3:${Number(wp.joints[2]).toFixed(0)}°`;
+      } else if (tUpper === 'MOVEL') {
         badgeClass = 'type-movel';
-        infoText = `X:${wp.cartesian.x} Y:${wp.cartesian.y} Z:${wp.cartesian.z}`;
-      } else if (wp.type === 'Gripper') {
+        infoText = `X:${wp.cartesian?.x ?? 0} Y:${wp.cartesian?.y ?? 0} Z:${wp.cartesian?.z ?? 0}`;
+      } else if (tUpper === 'MOVEC') {
+        badgeClass = 'type-movec';
+        const v = wp.via || { x: 0, y: 0, z: 0 };
+        infoText = `⌒ Via(${v.x},${v.y},${v.z}) → Đích(${wp.cartesian?.x ?? 0},${wp.cartesian?.z ?? 0})`;
+      } else if (tUpper === 'GRIPPER') {
         badgeClass = 'type-gripper';
-        infoText = `Kẹp ${wp.state === 'OPEN' ? 'MỞ' : 'ĐÓNG'}`;
-      } else if (wp.type === 'Wait') {
+        infoText = `Kẹp ${wp.state === 'OPEN' ? 'MỞ' : 'ĐÓNG'} (Pin ${wp.pin || 1})`;
+      } else if (tUpper === 'WAIT') {
         badgeClass = 'type-gripper';
-        infoText = `Chờ ${wp.delay_ms}ms`;
+        infoText = `Chờ ${wp.delay_ms ?? 500} ms`;
+      }
+
+      if (wp.comment) {
+        infoText += ` · "${esc(wp.comment)}"`;
       }
 
       const avoidBadge = this.isAutoAvoidWaypoint(wp)
-        ? `<span style="font-size: 9px; padding: 1px 4px; border-radius: 3px; background: rgba(251, 191, 36, 0.2); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.4);">🛡 Né</span>`
+        ? `<span style="font-size:9px;padding:1px 4px;border-radius:3px;background:rgba(251,191,36,0.2);color:#fbbf24;border:1px solid rgba(251,191,36,0.4);">🛡 Né</span>`
         : '';
 
-      return `
-        <div class="waypoint-item" id="wp-item-${idx}">
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <span style="color: var(--text-dim); font-size: 10px;">#${idx + 1}</span>
-            <span class="waypoint-type ${badgeClass}">${wp.type}</span>
-            ${avoidBadge}
-            <span style="font-size: 11px; color: #cbd5e1;">${infoText}</span>
-          </div>
-          <div style="display: flex; gap: 4px;">
-            <button class="btn" style="padding: 2px 4px; font-size: 10px;" onclick="window.trajectoryManager.goToWaypoint(${idx})" title="Di chuyển robot tới điểm này">📍</button>
-            <button class="btn" style="padding: 2px 4px; font-size: 10px;" onclick="window.trajectoryManager.deleteWaypoint(${idx})" title="Xóa">✕</button>
-          </div>
+      const isMotion = Array.isArray(wp.joints);
+      const isEditing = this.editingIndex === idx;
+
+      const mainRow = document.createElement('div');
+      mainRow.className = 'waypoint-row-main';
+      mainRow.innerHTML = `
+        <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
+          <span class="wp-drag-grip" title="Giữ kéo để đổi thứ tự">⋮⋮</span>
+          <span style="color:var(--text-dim);font-size:10px;font-family:var(--font-mono);">#${idx + 1}</span>
+          <span class="waypoint-type ${badgeClass}">${esc(wp.type)}</span>
+          ${avoidBadge}
+          <span style="font-size:10.5px;color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(infoText)}">${infoText}</span>
+        </div>
+        <div class="wp-actions">
+          ${isMotion ? `<button type="button" class="wp-act-btn btn-wp-goto" title="Đưa robot 3D tới điểm này">📍</button>` : ''}
+          ${isMotion ? `<button type="button" class="wp-act-btn btn-wp-touchup" title="Ghi đè vị trí 3D hiện tại vào điểm này (Touch-up)">⟳</button>` : ''}
+          <button type="button" class="wp-act-btn btn-wp-up" title="Chuyển lên" ${idx === 0 ? 'disabled' : ''}>▲</button>
+          <button type="button" class="wp-act-btn btn-wp-down" title="Chuyển xuống" ${idx === this.waypoints.length - 1 ? 'disabled' : ''}>▼</button>
+          <button type="button" class="wp-act-btn btn-wp-edit" title="Sửa thông số / Đổi lệnh / Chèn điểm">${isEditing ? '▾' : '✎'}</button>
+          <button type="button" class="wp-act-btn danger btn-wp-del" title="Xóa bước này">✕</button>
         </div>
       `;
-    }).join('');
+
+      mainRow.querySelector('.btn-wp-goto')?.addEventListener('click', () => this.goToWaypoint(idx));
+      mainRow.querySelector('.btn-wp-touchup')?.addEventListener('click', () => this.touchUpWaypoint(idx));
+      mainRow.querySelector('.btn-wp-up')?.addEventListener('click', () => this.moveWaypoint(idx, idx - 1));
+      mainRow.querySelector('.btn-wp-down')?.addEventListener('click', () => this.moveWaypoint(idx, idx + 1));
+      mainRow.querySelector('.btn-wp-edit')?.addEventListener('click', () => this.toggleEditDrawer(idx));
+      mainRow.querySelector('.btn-wp-del')?.addEventListener('click', () => this.deleteWaypoint(idx));
+
+      card.appendChild(mainRow);
+
+      // Drag-and-drop events
+      card.addEventListener('dragstart', (e) => {
+        if (e.target.closest('input, select, button')) {
+          e.preventDefault();
+          return;
+        }
+        this.dragSrcIndex = idx;
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', String(idx)); } catch (_) {}
+      });
+      card.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        card.classList.add('drag-over');
+      });
+      card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+      card.addEventListener('drop', (e) => {
+        e.preventDefault();
+        card.classList.remove('drag-over');
+        if (this.dragSrcIndex >= 0 && this.dragSrcIndex !== idx) {
+          this.moveWaypoint(this.dragSrcIndex, idx);
+        }
+        this.dragSrcIndex = -1;
+      });
+
+      // Expandable Inline Edit Drawer
+      if (isEditing) {
+        const drawer = document.createElement('div');
+        drawer.className = 'waypoint-edit-drawer';
+        drawer.draggable = false;
+
+        if (isMotion) {
+          const via = wp.via || this._computeDefaultViaPoint(wp.cartesian || { x: 0, y: 0, z: 0 }, idx - 1);
+          drawer.innerHTML = `
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+              <div>
+                <label style="color:var(--text-dim);font-size:9.5px;">Kiểu chuyển động</label>
+                <select class="num-input edit-wp-type" style="width:100%;text-align:left;">
+                  <option value="MoveJ" ${tUpper === 'MOVEJ' ? 'selected' : ''}>MoveJ (Khớp cong)</option>
+                  <option value="MoveL" ${tUpper === 'MOVEL' ? 'selected' : ''}>MoveL (Đường thẳng)</option>
+                  <option value="MoveC" ${tUpper === 'MOVEC' ? 'selected' : ''}>MoveC (Cung tròn 3 điểm)</option>
+                </select>
+              </div>
+              <div>
+                <label style="color:var(--text-dim);font-size:9.5px;">Tốc độ F (%)</label>
+                <input type="number" class="num-input edit-wp-speed" style="width:100%;" min="5" max="200" step="5" value="${wp.speed || 100}">
+              </div>
+            </div>
+            ${tUpper === 'MOVEC' ? `
+              <div style="padding:6px;border-radius:5px;background:rgba(192,132,252,0.08);border:1px solid rgba(192,132,252,0.3);">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <span style="color:#d8b4fe;font-weight:700;font-size:10px;">◆ Điểm uốn giữa cung (Via Point)</span>
+                  <button type="button" class="btn btn-capture-via" style="padding:2px 6px;font-size:9.5px;border-color:rgba(192,132,252,0.5);color:#e9d5ff;">🎯 Lấy TCP hiện tại làm Via</button>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;">
+                  <div><label style="font-size:9px;color:#fca5a5;">Via X</label><input type="number" class="num-input edit-via-x" style="width:100%;" step="1" value="${via.x}"></div>
+                  <div><label style="font-size:9px;color:#86efac;">Via Y</label><input type="number" class="num-input edit-via-y" style="width:100%;" step="1" value="${via.y}"></div>
+                  <div><label style="font-size:9px;color:#7dd3fc;">Via Z</label><input type="number" class="num-input edit-via-z" style="width:100%;" step="1" value="${via.z}"></div>
+                </div>
+              </div>
+            ` : ''}
+            <div>
+              <label style="color:var(--text-dim);font-size:9.5px;">Ghi chú lệnh</label>
+              <input type="text" class="num-input edit-wp-comment" style="width:100%;text-align:left;" placeholder="VD: Điểm nhấc phôi..." value="${esc(wp.comment || '')}">
+            </div>
+            <div style="display:flex;gap:4px;padding-top:3px;">
+              <button type="button" class="btn btn-ins-after-j" style="flex:1;justify-content:center;padding:3px 4px;font-size:9.5px;">+ Chèn MoveJ sau</button>
+              <button type="button" class="btn btn-ins-after-l" style="flex:1;justify-content:center;padding:3px 4px;font-size:9.5px;">+ Chèn MoveL sau</button>
+              <button type="button" class="btn btn-primary btn-done-edit" style="padding:3px 8px;font-size:9.5px;">Xong</button>
+            </div>
+          `;
+
+          drawer.querySelector('.edit-wp-type')?.addEventListener('change', (e) => {
+            wp.type = e.target.value;
+            if (wp.type === 'MoveC' && !wp.via) {
+              wp.via = this._computeDefaultViaPoint(wp.cartesian || { x: 0, y: 0, z: 0 }, idx - 1);
+            }
+            this.updateListUI();
+          });
+          drawer.querySelector('.edit-wp-speed')?.addEventListener('change', (e) => {
+            wp.speed = Math.max(5, Math.min(200, parseFloat(e.target.value) || 100));
+            this.updateListUI();
+          });
+          drawer.querySelector('.edit-wp-comment')?.addEventListener('change', (e) => {
+            wp.comment = e.target.value.trim();
+            this.updateListUI();
+          });
+          drawer.querySelector('.btn-capture-via')?.addEventListener('click', () => this.captureCurrentTCPAsVia(idx));
+          ['x', 'y', 'z'].forEach(ax => {
+            drawer.querySelector(`.edit-via-${ax}`)?.addEventListener('change', (e) => {
+              if (!wp.via) wp.via = { ...via };
+              wp.via[ax] = parseFloat(e.target.value) || 0;
+              this.updateListUI();
+            });
+          });
+        } else if (tUpper === 'GRIPPER') {
+          drawer.innerHTML = `
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+              <div>
+                <label style="color:var(--text-dim);font-size:9.5px;">Trạng thái Kẹp</label>
+                <select class="num-input edit-grip-state" style="width:100%;text-align:left;">
+                  <option value="OPEN" ${wp.state === 'OPEN' ? 'selected' : ''}>MỞ KẸP (OPEN)</option>
+                  <option value="CLOSE" ${wp.state === 'CLOSE' ? 'selected' : ''}>ĐÓNG KẸP (CLOSE)</option>
+                </select>
+              </div>
+              <div>
+                <label style="color:var(--text-dim);font-size:9.5px;">Chân IO (Pin)</label>
+                <input type="number" class="num-input edit-grip-pin" style="width:100%;" min="1" max="16" value="${wp.pin || 1}">
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="button" class="btn btn-primary btn-done-edit" style="padding:3px 8px;font-size:9.5px;">Xong</button>
+            </div>
+          `;
+          drawer.querySelector('.edit-grip-state')?.addEventListener('change', (e) => {
+            wp.state = e.target.value;
+            this.updateListUI();
+          });
+          drawer.querySelector('.edit-grip-pin')?.addEventListener('change', (e) => {
+            wp.pin = Math.max(1, parseInt(e.target.value, 10) || 1);
+            this.updateListUI();
+          });
+        } else if (tUpper === 'WAIT') {
+          drawer.innerHTML = `
+            <div style="display:flex;align-items:center;gap:6px;">
+              <label style="color:var(--text-dim);font-size:10px;white-space:nowrap;">Thời gian chờ (ms):</label>
+              <input type="number" class="num-input edit-wait-ms" style="flex:1;" min="50" max="60000" step="100" value="${wp.delay_ms ?? 500}">
+              <button type="button" class="btn btn-primary btn-done-edit" style="padding:3px 8px;font-size:9.5px;">Xong</button>
+            </div>
+          `;
+          drawer.querySelector('.edit-wait-ms')?.addEventListener('change', (e) => {
+            wp.delay_ms = Math.max(0, parseInt(e.target.value, 10) || 500);
+            this.updateListUI();
+          });
+        }
+
+        drawer.querySelector('.btn-ins-after-j')?.addEventListener('click', () => this.addWaypoint('MoveJ', idx));
+        drawer.querySelector('.btn-ins-after-l')?.addEventListener('click', () => this.addWaypoint('MoveL', idx));
+        drawer.querySelector('.btn-done-edit')?.addEventListener('click', () => this.toggleEditDrawer(-1));
+        card.appendChild(drawer);
+      }
+
+      container.appendChild(card);
+    });
   }
 
-  goToWaypoint(idx) {
-    const wp = this.waypoints[idx];
-    if (wp && wp.joints) {
-      window.app.setJointsFromExternal(wp.joints);
+  /* --------- WebSocket Real-Hardware Stream Progress Handlers --------- */
+  handleStreamProgress(msg) {
+    if (!this.isHardwareStreaming) return;
+    const lbl = document.getElementById('stream-progress-label');
+    if (lbl) {
+      lbl.textContent = `⚡ ${msg.step}/${msg.total}`;
+    }
+    if (typeof msg.waypoint_index === 'number' && msg.waypoint_index >= 0) {
+      document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
+      document.getElementById(`wp-item-${msg.waypoint_index}`)?.classList.add('active');
+    }
+    if (Array.isArray(msg.app_joints) && msg.app_joints.length === 6) {
+      window.app?.setJointsFromExternal?.(msg.app_joints);
     }
   }
 
-  deleteWaypoint(idx) {
-    if (this.isPlaying) {
-      alert("Vui lòng dừng mô phỏng/chạy thực tế trước khi xóa điểm!");
-      return;
+  handleStreamDone(msg) {
+    const wasStreaming = this.isHardwareStreaming;
+    this.isHardwareStreaming = false;
+    this.isPlaying = false;
+    if (window.serialUI) window.serialUI.isStreaming = false;
+
+    const btnReal = document.getElementById('btn-play-real');
+    const btnSim = document.getElementById('btn-play-sim');
+    const lbl = document.getElementById('stream-progress-label');
+    if (lbl) lbl.textContent = '';
+    if (btnSim) btnSim.innerText = '▶ Chạy Mô Phỏng';
+    if (btnReal) {
+      const live = window.app?.isLiveModeActive?.();
+      btnReal.disabled = !live;
+      btnReal.innerText = live ? '🤖 Chạy Thực Tế' : '🔒 Chạy Thực Tế';
     }
-    this.waypoints.splice(idx, 1);
-    this.updateListUI();
+    document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
+
+    if (wasStreaming) {
+      if (msg.success) {
+        window.app?.toast?.('✅ Đã chạy hoàn tất chương trình trên cánh tay thật!', 'success');
+      } else if (msg.reason) {
+        window.app?.toast?.(`⚠️ Dừng chạy thực tế: ${msg.reason}`, 'warning', 3600);
+      }
+    }
   }
 
+  /* --------- Simulation & Interlocked Real Execution --------- */
   async toggleSimulation(realMode = false) {
     const btnSim = document.getElementById('btn-play-sim');
     const btnReal = document.getElementById('btn-play-real');
+
     if (this.isPlaying) {
+      if (this.isHardwareStreaming) {
+        await fetch('/api/abort_stream', { method: 'POST' }).catch(() => {});
+      }
       this.isPlaying = false;
-      if (btnSim) btnSim.innerText = "▶ Chạy Mô Phỏng";
-      if (btnReal) btnReal.innerText = "🤖 Chạy Thực Tế";
+      this.isHardwareStreaming = false;
+      if (window.serialUI) window.serialUI.isStreaming = false;
+      if (btnSim) btnSim.innerText = '▶ Chạy Mô Phỏng';
+      if (btnReal) {
+        const live = window.app?.isLiveModeActive?.();
+        btnReal.disabled = !live;
+        btnReal.innerText = live ? '🤖 Chạy Thực Tế' : '🔒 Chạy Thực Tế';
+      }
       return;
     }
 
     if (this.waypoints.length < 2) {
-      alert("Cần tối thiểu 2 điểm để mô phỏng đường đi!");
+      window.app?.toast?.('Cần tối thiểu 2 điểm trong kịch bản để chạy quỹ đạo!', 'warning');
       return;
     }
 
-    if (realMode && (!window.serialUI || !window.serialUI.isConnected)) {
-      alert("⚠️ Chưa kết nối USB STM32! Hãy kết nối cổng COM trước khi bấm Chạy Thực Tế.");
-      return;
-    }
-    if (realMode && window.serialUI?.estopActive) {
-      alert("⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi chạy thực tế.");
+    if (realMode) {
+      if (!window.app?.isLiveModeActive?.()) {
+        window.app?.toast?.('🔒 Đang khóa ở Chế độ Mô Phỏng! Hãy chuyển sang 🤖 Thực Tế trên thanh đầu trang trước.', 'warning', 3500);
+        return;
+      }
+      if (!window.serialUI || !window.serialUI.isConnected) {
+        window.app?.toast?.('⚠️ Chưa kết nối USB STM32! Hãy chọn cổng COM và bấm Kết Nối.', 'error');
+        return;
+      }
+      if (window.serialUI.estopActive) {
+        window.app?.toast?.('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước.', 'error');
+        return;
+      }
+
+      // Unified ACK-synchronized hardware streaming (pauses M114 polling, checks Soft Limits, discretizes MoveL/MoveC!)
+      const defaultSpeed = window.serialUI.getMotorSettings().speed || 100;
+      this.isPlaying = true;
+      this.isHardwareStreaming = true;
+      window.serialUI.isStreaming = true;
+      window.serialUI.setEnableButtonState(true);
+      if (btnReal) btnReal.innerText = '⏹ Dừng Thực Tế';
+
+      try {
+        const res = await fetch('/api/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            waypoints: this.waypoints,
+            mode: 'stm32_ascii',
+            apply_hw_sign: true,
+            speed: defaultSpeed,
+            tcp_offset: this._getTcpOffsetArray(),
+            discretize_cartesian: true
+          })
+        });
+        const data = await res.json();
+        if (!data.success) {
+          this.handleStreamDone({ success: false, reason: data.error || 'Không thể truyền lệnh xuống STM32' });
+        } else {
+          window.app?.toast?.(`🤖 Đang chạy thực tế (${data.lines_queued} bước lệnh có kiểm soát ACK)...`, 'info');
+        }
+      } catch (e) {
+        this.handleStreamDone({ success: false, reason: e.message });
+      }
       return;
     }
 
-    // Automatically check & insert obstacle-avoidance points before simulation if enabled
+    // --- 3D Simulation Mode (True MoveJ / MoveL / MoveC trajectories!) ---
     const avoidCfg = this.getAvoidanceSettings();
     const hasObstacles = window.stlManager && window.stlManager.workcellObjects.length > 0;
     const motionCount = this.waypoints.filter(w => Array.isArray(w.joints)).length;
@@ -496,92 +947,59 @@ class TrajectoryManager {
       if (!ok) return;
     }
 
-    this.isPlaying = true;
-    if (realMode) {
-      if (btnReal) btnReal.innerText = "⏹ Dừng Thực Tế";
-      if (window.serialUI) window.serialUI.setEnableButtonState(true);
-    } else if (btnSim) {
-      btnSim.innerText = "⏹ Dừng Mô Phỏng";
+    let planned = null;
+    try {
+      planned = await this._fetchPlannedProgram(28);
+    } catch (_) {
+      planned = null;
     }
+    const segByToIdx = new Map();
+    (planned?.segments || []).forEach(seg => segByToIdx.set(seg.to_index, seg));
+
+    this.isPlaying = true;
+    if (btnSim) btnSim.innerText = '⏹ Dừng Mô Phỏng';
 
     for (let i = 0; i < this.waypoints.length; i++) {
       if (!this.isPlaying) break;
-      if (realMode && window.serialUI?.estopActive) {
-        this.isPlaying = false;
-        break;
-      }
 
-      document.querySelectorAll('.waypoint-item').forEach(el => el.classList.remove('active'));
-      const activeEl = document.getElementById(`wp-item-${i}`);
-      if (activeEl) activeEl.classList.add('active');
+      document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
+      document.getElementById(`wp-item-${i}`)?.classList.add('active');
 
       const wp = this.waypoints[i];
-      if (wp.joints) {
-        if (realMode && window.serialUI && window.serialUI.isConnected) {
-          window.serialUI.sendJointJog(wp.joints, false);
-        }
-        await this.animateInterpolation(this.robot.joints, wp.joints, 30, realMode);
-      } else if (wp.type === 'Gripper') {
-        if (realMode && window.serialUI?.isConnected) {
-          await window.serialUI.sendGripper(wp.state, wp.pin || 1);
+      if (Array.isArray(wp.joints)) {
+        const seg = segByToIdx.get(i);
+        if (seg && Array.isArray(seg.points) && seg.points.length >= 2) {
+          await this.animatePointSequence(seg.points.map(p => p.joint_angles));
         } else {
-          window.serialUI?.logMessage?.('SYS', `[SIM] Gripper ${wp.state === 'CLOSE' ? 'CLOSE' : 'OPEN'} (Pin ${wp.pin || 1})`);
+          await this.animateInterpolation(this.robot.joints, wp.joints);
         }
-        await new Promise(r => setTimeout(r, 250));
+      } else if (wp.type === 'Gripper') {
+        window.serialUI?.logMessage?.('SYS', `[SIM] Gripper ${wp.state === 'CLOSE' ? 'CLOSE' : 'OPEN'} (Pin ${wp.pin || 1})`);
+        await new Promise(r => setTimeout(r, 240));
       } else if (wp.type === 'Wait') {
         const ms = Math.max(0, wp.delay_ms || 0);
-        await new Promise(r => setTimeout(r, realMode ? ms : Math.min(ms, 500)));
+        await new Promise(r => setTimeout(r, Math.min(ms, 600)));
       }
     }
 
     this.isPlaying = false;
-    if (btnSim) btnSim.innerText = "▶ Chạy Mô Phỏng";
-    if (btnReal) btnReal.innerText = "🤖 Chạy Thực Tế";
-    document.querySelectorAll('.waypoint-item').forEach(el => el.classList.remove('active'));
-  }
-
-  computeMoveDurationMs(startQ, endQ) {
-    const cfg = window.serialUI?.getMotorSettings?.() || {};
-    const fScale = Math.max(0.05, Math.min(3.0, (cfg.speed || 100) / 100.0));
-    const hardCap = Math.min(cfg.max_steps_sec || 4000, 24000);
-    const accel = Math.max(50, parseFloat(cfg.accel) || 2500);
-    let durationSec = 0;
-
-    for (let k = 0; k < 6; k++) {
-      const deltaDeg = Math.abs((endQ[k] || 0) - (startQ[k] || 0));
-      if (deltaDeg <= 0.001) continue;
-      const ppr = cfg.ppr?.[k] || 3200;
-      const gear = cfg.gear?.[k] || 1;
-      const deltaSteps = (deltaDeg * ppr * gear) / 360.0;
-      const baseSpd = cfg.axis_speed?.[k] || 2000;
-      const effSpeed = Math.max(50, Math.min(hardCap, baseSpd * fScale));
-      // Trapezoidal / triangular stepper timing profile matching STM32 accel & max speed
-      const dRamp = (effSpeed * effSpeed) / accel;
-      const t = (deltaSteps >= dRamp)
-        ? (deltaSteps / effSpeed) + (effSpeed / accel)
-        : 2.0 * Math.sqrt(deltaSteps / accel);
-      if (t > durationSec) durationSec = t;
-    }
-    return durationSec * 1000.0;
+    if (btnSim) btnSim.innerText = '▶ Chạy Mô Phỏng';
+    document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
   }
 
   computeSimDurationMs(startQ, endQ) {
-    // Fast, smooth, comfortable-to-watch 3D preview independent of real motor gear/speed limits
     let maxDeg = 0;
     for (let k = 0; k < 6; k++) {
       const d = Math.abs((endQ[k] || 0) - (startQ[k] || 0));
       if (d > maxDeg) maxDeg = d;
     }
-    if (maxDeg <= 0.01) return 120;
-    // ~110 deg/s visual speed, clamped cleanly to [380 ms, 1500 ms] per segment
-    return Math.max(380, Math.min(1500, (maxDeg / 110.0) * 1000.0));
+    if (maxDeg <= 0.01) return 140;
+    return Math.max(400, Math.min(1600, (maxDeg / 105.0) * 1000.0));
   }
 
-  animateInterpolation(startQ, endQ, steps = 30, realMode = false) {
-    const durationMs = realMode
-      ? Math.max(150, this.computeMoveDurationMs(startQ, endQ) * 1.03 + 60)
-      : this.computeSimDurationMs(startQ, endQ);
-
+  animatePointSequence(jointSamples) {
+    const n = jointSamples.length;
+    const durationMs = this.computeSimDurationMs(jointSamples[0], jointSamples[n - 1]);
     return new Promise((resolve) => {
       const startTime = performance.now();
       const stepFrame = () => {
@@ -589,15 +1007,20 @@ class TrajectoryManager {
           resolve();
           return;
         }
-        const elapsed = performance.now() - startTime;
-        const t = Math.min(1.0, elapsed / durationMs);
-        if (t >= 1.0) {
-          window.app.setJointsFromExternal(endQ);
+        const u = Math.min(1.0, (performance.now() - startTime) / durationMs);
+        if (u >= 1.0) {
+          window.app.setJointsFromExternal(jointSamples[n - 1]);
           resolve();
           return;
         }
-        const s = realMode ? t : (10 * Math.pow(t, 3) - 15 * Math.pow(t, 4) + 6 * Math.pow(t, 5));
-        const interpQ = startQ.map((q, i) => q + s * ((endQ[i] || 0) - (q || 0)));
+        // Smooth quintic ease along dense MoveJ / MoveL / MoveC IK samples
+        const s = 10 * Math.pow(u, 3) - 15 * Math.pow(u, 4) + 6 * Math.pow(u, 5);
+        const fIdx = s * (n - 1);
+        const i0 = Math.min(n - 2, Math.floor(fIdx));
+        const frac = fIdx - i0;
+        const qA = jointSamples[i0];
+        const qB = jointSamples[i0 + 1];
+        const interpQ = qA.map((v, j) => v + frac * (qB[j] - v));
         window.app.setJointsFromExternal(interpQ);
         requestAnimationFrame(stepFrame);
       };
@@ -605,9 +1028,13 @@ class TrajectoryManager {
     });
   }
 
+  animateInterpolation(startQ, endQ) {
+    return this.animatePointSequence([startQ, endQ]);
+  }
+
   async exportGCodeFile() {
     if (this.waypoints.length === 0) {
-      alert("Kịch bản đang trống! Hãy thêm ít nhất 1 điểm.");
+      window.app?.toast?.('Kịch bản đang trống! Hãy thêm ít nhất 1 điểm.', 'warning');
       return;
     }
 
@@ -629,29 +1056,37 @@ class TrajectoryManager {
       a.download = `lakrobo6_program_${Date.now()}.gcode`;
       a.click();
       URL.revokeObjectURL(url);
+      window.app?.toast?.('📤 Đã xuất file G-code', 'success');
     } catch (e) {
-      alert("Lỗi khi xuất G-code: " + e.message);
+      window.app?.toast?.('Lỗi khi xuất G-code: ' + e.message, 'error');
     }
   }
 
   async streamToUSB() {
+    if (!window.app?.isLiveModeActive?.()) {
+      window.app?.toast?.('🔒 Hãy chuyển công tắc sang 🤖 Thực Tế trước khi gửi G-code xuống mạch!', 'warning');
+      return;
+    }
     if (this.waypoints.length === 0) {
-      alert("Chưa có điểm nào để truyền!");
+      window.app?.toast?.('Chưa có điểm nào để truyền!', 'warning');
       return;
     }
     if (!window.serialUI || !window.serialUI.isConnected) {
-      alert("⚠️ Chưa kết nối USB STM32! Hãy kết nối cổng COM trước khi truyền chương trình.");
+      window.app?.toast?.('⚠️ Chưa kết nối USB STM32!', 'error');
       return;
     }
     if (window.serialUI.estopActive) {
-      alert("⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi truyền chương trình.");
+      window.app?.toast?.('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước.', 'error');
       return;
     }
 
-    if (!confirm("Bắt đầu truyền toàn bộ kịch bản xuống vi điều khiển STM32 qua USB?")) return;
+    if (!confirm('Truyền chương trình G-code chuẩn xuống vi điều khiển STM32 qua USB?')) return;
 
     const defaultSpeed = window.serialUI?.getMotorSettings?.().speed || 100;
     try {
+      this.isPlaying = true;
+      this.isHardwareStreaming = true;
+      window.serialUI.isStreaming = true;
       const res = await fetch('/api/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -664,12 +1099,12 @@ class TrajectoryManager {
       });
       const data = await res.json();
       if (data.success) {
-        alert(`Đã đưa ${data.lines_queued} lệnh vào hàng đợi truyền USB! Theo dõi tiến trình trong Terminal.`);
+        window.app?.toast?.(`⚡ Đã đưa ${data.lines_queued} dòng G-code vào hàng đợi USB`, 'success');
       } else {
-        alert("Lỗi: " + (data.error || "Không thể truyền dữ liệu. Hãy đảm bảo đã kết nối cổng USB!"));
+        this.handleStreamDone({ success: false, reason: data.error || 'Không thể truyền G-code' });
       }
     } catch (e) {
-      alert("Lỗi kết nối API: " + e.message);
+      this.handleStreamDone({ success: false, reason: e.message });
     }
   }
 
@@ -681,7 +1116,6 @@ class TrajectoryManager {
     const silentIfClear = !!opts.silentIfClear;
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
 
-    // Strip previous auto-generated avoidance points before re-planning / restoring
     const baseWaypoints = this.waypoints.filter(w => !this.isAutoAvoidWaypoint(w));
     const removedAvoidCount = this.waypoints.length - baseWaypoints.length;
 
@@ -713,35 +1147,20 @@ class TrajectoryManager {
     });
     if (motionIndices.length < 2) {
       if (!silentIfClear) {
-        alert("Cần ít nhất 2 điểm MoveJ/MoveL trong kịch bản để tính đường né vật cản!");
+        window.app?.toast?.('Cần ít nhất 2 điểm chuyển động để tính đường né vật cản!', 'warning');
       }
       return false;
     }
 
-    const tcpOff = [
-      this.robot.tcpOffset.x, this.robot.tcpOffset.y, this.robot.tcpOffset.z,
-      this.robot.tcpOffset.roll, this.robot.tcpOffset.pitch, this.robot.tcpOffset.yaw
-    ];
-
+    const tcpOff = this._getTcpOffsetArray();
     const avoidCfg = this.getAvoidanceSettings();
-    const rScale = avoidCfg.radius_scale || 1.0;
-
-    // Estimate each robot link's cross-section radius from its loaded STL bounds (use smallest dim, capped sensibly)
-    const linkRadii = [36, 36, 32, 30, 28, 26, 24].map(r => Math.round(r * rScale));
-    for (let li = 0; li <= 6; li++) {
-      const b = this.robot.stlBounds?.[li];
-      if (b) {
-        const sc = this.robot.linkOffsets?.[li]?.scale || 1.0;
-        const dims = [b.width * sc, b.depth * sc, b.height * sc].sort((a, c) => a - c);
-        linkRadii[li] = Math.round(Math.min(48, Math.max(24, Math.round(dims[0] * 0.45))) * rScale);
-      }
-    }
+    const linkRadii = this.getEstimatedLinkRadii();
 
     const btnAvoid = document.getElementById('btn-auto-avoid');
     const origBtnText = btnAvoid ? btnAvoid.innerText : '';
     if (btnAvoid) {
       btnAvoid.disabled = true;
-      btnAvoid.innerText = '⏳ Đang quét & né...';
+      btnAvoid.innerText = '⏳ Đang tính RRT...';
     }
 
     try {
@@ -752,7 +1171,6 @@ class TrajectoryManager {
         const wp = baseWaypoints[i];
         newWaypoints.push(wp);
 
-        // Find next motion waypoint
         if (!wp.joints) continue;
         let nextMotionIdx = -1;
         for (let k = i + 1; k < baseWaypoints.length; k++) {
@@ -781,18 +1199,16 @@ class TrajectoryManager {
             floor_z_mm: avoidCfg.floor_z_mm
           })
         });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (!data.success) {
-          alert(`⚠️ Đoạn #${i + 1} → #${nextMotionIdx + 1}: ${data.message}`);
+          this.showCollisionReport('danger', `⚠️ Đoạn #${i + 1} → #${nextMotionIdx + 1}: ${data.message}`);
+          window.app?.toast?.(`Đoạn #${i + 1}→#${nextMotionIdx + 1}: ${data.message}`, 'error', 3600);
           return false;
         }
         if (!data.direct_clear && data.path && data.path.length > 2) {
           const savedJoints = [...this.robot.joints];
           const avoidSpeed = wp.speed || window.serialUI?.getMotorSettings?.().speed || 100;
-          // Insert intermediate avoidance MoveJ waypoints with real FK poses
           for (let p = 1; p < data.path.length - 1; p++) {
             addedAvoidPoints++;
             const avoidQ = data.path[p];
@@ -816,39 +1232,27 @@ class TrajectoryManager {
 
       const obsNames = obstacles.map(o => o.name).join(', ');
       this.robot.clearCollisionHighlight?.();
-      this.collidingWpIndices = new Set();
       this.waypoints = newWaypoints;
+      this.editingIndex = -1;
       if (addedAvoidPoints > 0) {
         this.updateListUI();
         await this.generateAndShowCodePreview();
-        const restoredNote = removedAvoidCount > 0 ? ` (đã dọn ${removedAvoidCount} điểm né cũ)` : '';
         this.showCollisionReport(
           'warn',
-          `🛡 Đã quét ${obstacles.length} vật cản (${obsNames}) và sinh <b>${addedAvoidPoints} điểm MoveJ</b> né an toàn${restoredNote}. Đường tránh hiển thị màu vàng trên 3D.`
+          `🛡 Đã quét ${obstacles.length} vật cản (${obsNames}) và sinh <b>${addedAvoidPoints} điểm MoveJ</b> né an toàn. Đường tránh hiển thị màu vàng trên 3D.`
         );
         if (!silentIfClear) {
           window.app?.toast?.(`Đã sinh ${addedAvoidPoints} điểm né vật cản an toàn`, 'success');
         }
       } else {
-        if (removedAvoidCount > 0) {
-          this.updateListUI();
-          await this.generateAndShowCodePreview();
-          this.showCollisionReport(
-            'safe',
-            `✅ Đã quét ${obstacles.length} vật cản (${obsNames}): không còn bị cản — đã gỡ <b>${removedAvoidCount} điểm né cũ</b> và trả về quỹ đạo ban đầu.`
-          );
-          if (!silentIfClear) {
-            window.app?.toast?.(`Đã gỡ ${removedAvoidCount} điểm né cũ và khôi phục quỹ đạo ban đầu`, 'success');
-          }
-        } else {
-          await this.generateAndShowCodePreview();
-          this.showCollisionReport(
-            'safe',
-            `✅ Quét ${obstacles.length} vật cản (${obsNames}): đường đi thông thoáng, không va chạm.`
-          );
-          if (!silentIfClear) {
-            window.app?.toast?.('Đường đi hiện tại thông thoáng!', 'success');
-          }
+        this.updateListUI();
+        await this.generateAndShowCodePreview();
+        this.showCollisionReport(
+          'safe',
+          `✅ Quét ${obstacles.length} vật cản (${obsNames}): đường đi thông thoáng, không va chạm.`
+        );
+        if (!silentIfClear) {
+          window.app?.toast?.('Đường đi hiện tại thông thoáng!', 'success');
         }
       }
       return true;
@@ -889,10 +1293,7 @@ class TrajectoryManager {
   async checkTrajectoryCollisionsUI() {
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
     const avoidCfg = this.getAvoidanceSettings();
-    const tcpOff = [
-      this.robot.tcpOffset.x, this.robot.tcpOffset.y, this.robot.tcpOffset.z,
-      this.robot.tcpOffset.roll, this.robot.tcpOffset.pitch, this.robot.tcpOffset.yaw
-    ];
+    const tcpOff = this._getTcpOffsetArray();
 
     try {
       const payload = {
@@ -918,17 +1319,15 @@ class TrajectoryManager {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
-      document.querySelectorAll('.waypoint-item').forEach(el => el.classList.remove('colliding'));
+      document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('colliding'));
       if (data.colliding) {
         const badLinks = new Set();
         const details = [];
         if (Array.isArray(data.segments)) {
           data.segments.forEach(seg => {
             (seg.colliding_links || []).forEach(l => badLinks.add(l));
-            const elA = document.getElementById(`wp-item-${seg.from_index}`);
-            const elB = document.getElementById(`wp-item-${seg.to_index}`);
-            if (elA) elA.classList.add('colliding');
-            if (elB) elB.classList.add('colliding');
+            document.getElementById(`wp-item-${seg.from_index}`)?.classList.add('colliding');
+            document.getElementById(`wp-item-${seg.to_index}`)?.classList.add('colliding');
             details.push(`#${seg.from_index + 1}→#${seg.to_index + 1} chạm ${(seg.colliding_obstacles || []).join(', ')} (${seg.min_clearance_mm} mm)`);
           });
         } else {
@@ -936,10 +1335,7 @@ class TrajectoryManager {
           details.push(`Chạm ${(data.colliding_obstacles || []).join(', ')} (${data.min_clearance_mm} mm)`);
         }
         this.robot.setCollisionHighlight?.(Array.from(badLinks));
-        this.showCollisionReport(
-          'danger',
-          `⛔ <b>Phát hiện va chạm!</b><br>${details.slice(0, 3).join('<br>')}`
-        );
+        this.showCollisionReport('danger', `⛔ <b>Phát hiện va chạm!</b><br>${details.slice(0, 3).join('<br>')}`);
         window.app?.toast?.('Phát hiện va chạm — các khâu bị tô đỏ trên 3D', 'error');
       } else {
         this.robot.clearCollisionHighlight?.();

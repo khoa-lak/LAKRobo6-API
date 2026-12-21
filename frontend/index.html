@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LAKRobo6 3D OLP Studio</title>
-  <link rel="stylesheet" href="css/style.css?v=3.0">
+  <title>LAKRobo6 3D OLP Studio v3.2</title>
+  <link rel="stylesheet" href="css/style.css?v=3.2">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/TransformControls.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/STLLoader.js"></script>
 </head>
 <body>
-  <!-- TOP BAR -->
+  <!-- TOP STUDIO HEADER BAR -->
   <header>
     <div class="header-left">
       <div class="brand">
@@ -25,7 +25,7 @@
           </svg>
         </div>
         <h1>LAKRobo6</h1>
-        <span class="brand-ver">v3.0</span>
+        <span class="brand-ver">v3.2</span>
       </div>
 
       <div class="menubar">
@@ -40,31 +40,58 @@
             <button id="menu-open-library-folder">📁 Mở thư mục thư viện</button>
             <div class="menu-divider"></div>
             <button id="menu-export-gcode">📤 Xuất G-code (.gcode)</button>
+            <div class="menu-divider"></div>
+            <button id="menu-unlist-model" style="color:#fbbf24;">✕ Xóa Model khỏi danh sách</button>
+            <button id="menu-delete-model-file" style="color:#f87171;">🗑 Delete File (.json vĩnh viễn)...</button>
+          </div>
+        </div>
+
+        <div class="menu-dropdown" id="robot-arch-dropdown">
+          <button class="menu-trigger" id="robot-arch-trigger">Dòng Robot ▾</button>
+          <div class="menu-list">
+            <button type="button" class="arch-tab active" data-arch="articulated_6dof">🦾 Cánh Tay 6 Trục (6-DOF) ✓</button>
+            <div class="menu-divider"></div>
+            <button type="button" class="arch-tab" data-arch="scara_4dof">🏗 SCARA 4 Trục (Khung sẵn)</button>
+            <button type="button" class="arch-tab" data-arch="palletizing_4dof">📦 Palletizing 4-5 Trục (Khung sẵn)</button>
+            <button type="button" class="arch-tab" data-arch="delta_3dof">🕸 Delta Song Song (Khung sẵn)</button>
+            <button type="button" class="arch-tab" data-arch="cobot_7dof">🐍 7 Trục / Rail Trượt (Khung sẵn)</button>
           </div>
         </div>
 
         <button id="btn-quick-undo" class="btn-toolbar" title="Hoàn tác (Ctrl+Z)">↩</button>
+        <button id="btn-quick-redo" class="btn-toolbar" title="Làm lại (Ctrl+Y)">↪</button>
 
         <div class="model-selector-box">
           <span>Model</span>
           <select id="robot-model-select" title="Chọn Model cánh tay robot">
             <option value="lakrobo6_default">LAKRobo6 Mặc Định</option>
           </select>
-          <button id="btn-header-delete-model" class="btn btn-ghost" style="color:#f87171;" title="Xóa hoặc Reset Model đang chọn">🗑</button>
+          <button id="btn-header-unlist-model" class="btn btn-ghost" style="color:#fbbf24;padding:2px 6px;font-size:11px;" title="Xóa Model khỏi danh sách hiển thị (Giữ nguyên file .json trên ổ đĩa)">✕ Xóa</button>
+          <button id="btn-header-delete-file" class="btn btn-ghost" style="color:#f87171;padding:2px 6px;font-size:11px;" title="Delete File — Xóa hẳn file .json của Model này khỏi ổ đĩa">🗑 Delete File</button>
         </div>
       </div>
     </div>
 
-    <!-- CENTER WORKSPACE TABS -->
+    <!-- CENTER: 3 STREAMLINED WORKSPACE TABS -->
     <nav class="workspace-tabs" id="workspace-tabs">
-      <button class="ws-tab active" data-ws="ws-assembly">1. Mô Hình 3D</button>
-      <button class="ws-tab" data-ws="ws-dh">2. Bảng DH</button>
-      <button class="ws-tab" data-ws="ws-control">3. Điều Khiển</button>
-      <button class="ws-tab" data-ws="ws-settings">4. Cài Đặt</button>
+      <button class="ws-tab active" data-ws="ws-assembly">1. Mô Hình &amp; DH</button>
+      <button class="ws-tab" data-ws="ws-control">2. Điều Khiển &amp; OLP</button>
+      <button class="ws-tab" data-ws="ws-settings">3. Cài Đặt</button>
     </nav>
 
-    <!-- RIGHT: LIMIT LEDs, USB, ENABLE & E-STOP -->
+    <!-- RIGHT: VIEW LAYOUT, UI SCALE, LIMIT LEDs, USB, ENABLE & E-STOP -->
     <div class="header-right">
+      <div class="layout-quick-bar" title="Ẩn/hiện bảng trái, phóng toàn màn hình 3D & cỡ chữ giao diện">
+        <button type="button" id="btn-layout-left" class="btn-layout active" title="Ẩn/Hiện cột công cụ bên trái">◧</button>
+        <button type="button" id="btn-layout-zen" class="btn-layout" title="Chế độ Toàn màn hình 3D (Zen View)">⛶</button>
+        <select id="ui-scale-select" class="ui-scale-select" title="Tăng/giảm kích thước chữ & công cụ giao diện">
+          <option value="0.9">UI 90%</option>
+          <option value="1" selected>UI 100%</option>
+          <option value="1.08">UI 108%</option>
+          <option value="1.16">UI 116%</option>
+        </select>
+      </div>
+
       <div class="limit-led-bar" id="limit-led-bar" title="Cảm biến Limit 6 trục (Xanh = An toàn, Đỏ = Đang kích hoạt)">
         <span style="font-weight:700;color:var(--text-dim);">LIM</span>
         <span class="limit-led-item"><span id="limit-led-1" class="limit-dot"></span>1</span>
@@ -90,7 +117,7 @@
       </div>
 
       <button id="btn-toggle-enable" class="btn" style="padding:5px 9px;" title="Bật / Tắt Enable động cơ (M17 / M18)">⚡ Enable</button>
-      <button id="btn-estop" class="btn btn-danger btn-estop" title="Dừng khẩn cấp (M112)">E-STOP</button>
+      <button id="btn-estop" class="btn btn-danger btn-estop" title="Dừng khẩn cấp (M112)">⛔ E-STOP</button>
     </div>
   </header>
 
@@ -103,8 +130,20 @@
     <aside class="side-panel left-panel" id="left-panel">
       <div class="panel-content">
 
-        <!-- 1. MÔ HÌNH 3D & IMPORT STL -->
+        <!-- 1. MÔ HÌNH 3D, IMPORT STL & NÚT BẬT BẢNG DH / TCP NỔI -->
         <div id="ws-pane-assembly" class="ws-pane active">
+          <div class="section-card" style="padding:9px 11px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <div>
+                <div style="font-size:11.5px;font-weight:700;color:#e2e8f0;">Thông Số Động Học &amp; TCP</div>
+                <div id="dh-sidebar-reach" style="font-size:10px;color:var(--accent);font-family:var(--font-mono);margin-top:1px;">Bấm để mở cửa sổ Bảng DH nổi</div>
+              </div>
+              <button type="button" id="btn-toggle-dh-panel" class="btn btn-primary" style="padding:5px 10px;font-size:11px;">
+                📐 Bảng DH &amp; TCP
+              </button>
+            </div>
+          </div>
+
           <div class="section-card">
             <div class="section-title">
               <span>Cấu Trúc Cánh Tay (Part 0 → 6)</span>
@@ -114,101 +153,70 @@
               </div>
             </div>
             <p class="section-hint">
-              Gắn file <code>.stl</code> cho từng khâu. Nhấp trực tiếp lên Part trên màn hình 3D để hiện gốc riêng (🟡) và chỉnh vị trí, góc xoay, trục quay.
+              Gắn file <code>.stl</code> cho từng khâu. Nhấp trực tiếp lên Part trên 3D để hiện Gốc riêng (🟡) cùng mũi tên Kéo + vòng Xoay.
             </p>
             <div class="part-tree-list" id="part-tree-list"></div>
           </div>
 
           <div class="section-card">
-            <div class="section-title"><span>Tên Model Cánh Tay</span></div>
+            <div class="section-title"><span>Tên &amp; Nơi Lưu Model Cánh Tay</span></div>
             <input type="text" id="assembly-model-name" class="num-input" style="width:100%;text-align:left;padding:6px 8px;" placeholder="VD: Robot 6-DOF v2...">
-            <div style="display:flex;gap:6px;">
-              <button id="btn-assembly-save" class="btn btn-success" style="flex:1;justify-content:center;">💾 Đổi tên & Lưu</button>
-              <button id="btn-assembly-delete" class="btn btn-danger" style="padding:6px 12px;">Reset</button>
+            <div id="model-save-path-hint" style="font-size:10px;color:var(--text-dim);font-family:var(--font-mono);word-break:break-all;line-height:1.35;">
+              📁 Chưa chọn thư mục lưu — Bấm Lưu để chọn thư mục
+            </div>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-assembly-save" class="btn btn-success" style="flex:1;justify-content:center;" title="Lưu Model (Lần đầu sẽ mở hộp thoại chọn thư mục lưu)">💾 Lưu</button>
+              <button id="btn-assembly-choose-folder" class="btn" style="padding:6px 9px;" title="Chọn thư mục khác để lưu file (.robot.json)">📁 Chọn nơi lưu...</button>
+            </div>
+            <div style="display:flex;gap:5px;margin-top:5px;">
+              <button id="btn-assembly-unlist" class="btn" style="flex:1;justify-content:center;color:#fbbf24;border-color:rgba(245,158,11,0.3);" title="Xóa Model khỏi danh sách chọn (File .json vẫn giữ nguyên trên máy)">✕ Xóa khỏi list</button>
+              <button id="btn-assembly-delete-file" class="btn btn-danger" style="flex:1;justify-content:center;" title="Xóa hẳn file .json của Model này khỏi ổ đĩa">🗑 Delete File</button>
             </div>
           </div>
 
           <div class="section-card">
-            <div class="section-title"><span>Quy ước hệ trục 3D</span></div>
-            <div class="section-hint">
-              <div><b style="color:#ff5252;">X (Đỏ)</b> · <b style="color:#4ade80;">Y (Xanh lá)</b> · <b style="color:#38bdf8;">Z (Xanh dương — hướng lên)</b></div>
-              <div style="margin-top:3px;">⚪ <b>Gốc 1:</b> Gốc cố định tại (0, 0, 0) &nbsp;|&nbsp; 🟡 <b>Gốc 2:</b> Gốc riêng của Part đang chọn</div>
+            <div class="section-title"><span>Phân biệt Gốc Cứng &amp; Gốc Part</span></div>
+            <div class="section-hint" style="display:flex;flex-direction:column;gap:5px;">
+              <div>⚪ <b>Gốc Cứng Cố Định (0,0,0):</b> Trục màu <b style="color:#cbd5e1;">Trắng-Bạc kim loại</b> cố định dưới sàn (<code>X₀, Y₀, Z₀</code>).</div>
+              <div>🟡 <b>Gốc Part đang chọn:</b> Tâm <b>Vàng Kim</b> kèm 1 bộ trục Kéo + Xoay chuẩn <b style="color:#ff5252;">X Đỏ</b> · <b style="color:#4ade80;">Y Xanh lá</b> · <b style="color:#38bdf8;">Z Xanh dương</b>.</div>
             </div>
           </div>
         </div>
 
-        <!-- 2. BẢNG DH & TCP -->
-        <div id="ws-pane-dh" class="ws-pane" style="display:none;">
-          <div class="section-card">
-            <div class="section-title" style="flex-wrap:wrap;">
-              <span>Bảng Động Học DH</span>
-              <div style="display:flex;gap:4px;">
-                <button id="btn-auto-dh-from-parts" class="btn btn-success" style="padding:3px 8px;font-size:10.5px;" title="Đọc vị trí gốc hiện tại của từng Part đã kéo thả và cập nhật ngược vào Bảng DH">Cập nhật DH từ Joint</button>
-                <button id="btn-reset-dh" class="btn" style="padding:3px 8px;font-size:10.5px;">Mặc định</button>
+        <!-- 3. ĐIỀU KHIỂN (CHẾ ĐỘ AN TOÀN / FK / JOG HỆ TỌA ĐỘ / IK) -->
+        <div id="ws-pane-control" class="ws-pane" style="display:none;">
+          <!-- Khối chọn Chế độ Mô Phỏng / Thực Tế (Chỉ hiển thị tại Tab Điều Khiển) -->
+          <div class="mode-interlock-card" id="mode-interlock-card">
+            <div class="opmode-switch" id="opmode-switch" style="width:100%;display:grid;grid-template-columns:1fr 1fr;">
+              <button type="button" id="btn-opmode-sim" class="opmode-btn active-sim" style="justify-content:center;">
+                <span>🖥</span> Mô Phỏng
+              </button>
+              <button type="button" id="btn-opmode-live" class="opmode-btn" style="justify-content:center;">
+                <span>🤖</span> Thực Tế
+              </button>
+            </div>
+            <div class="hw-safety-sub" id="hw-safety-sub" style="text-align:center;">Khóa an toàn — kéo Jog chỉ quay mô hình 3D</div>
+
+            <!-- Chỉ mở khi đang ở Chế Độ Thực Tế -->
+            <div id="live-jog-subcontrols" class="live-jog-subcontrols" style="display:none;">
+              <label class="live-drag-row" for="chk-sync-hw-jog">
+                <span>⚡ Truyền Jog liên tục khi kéo thanh trượt / Gizmo</span>
+                <span class="toggle-switch">
+                  <input type="checkbox" id="chk-sync-hw-jog">
+                  <span class="toggle-slider"></span>
+                </span>
+              </label>
+              <div style="display:flex;gap:5px;margin-top:5px;">
+                <button type="button" id="btn-send-pose-once" class="btn btn-success" style="flex:1;justify-content:center;padding:4px 6px;font-size:10.5px;" title="Gửi góc khớp 3D hiện tại xuống cánh tay thật 1 lần an toàn">📤 Gửi góc tới Mạch</button>
+                <button type="button" id="btn-sync-3d-from-hw" class="btn" style="padding:4px 8px;font-size:10.5px;" title="Đọc vị trí thực tế từ mạch STM32 áp lên mô hình 3D">📥 Đồng bộ ← Mạch</button>
               </div>
             </div>
-            <p class="section-hint">Tự tính tâm khớp J1–J6 từ gốc riêng của từng Part, hoặc chỉnh trực tiếp các thông số bên dưới.</p>
-            <div class="dh-table-wrapper">
-              <table class="dh-table" id="dh-editor-table">
-                <thead>
-                  <tr>
-                    <th>Khớp</th>
-                    <th>Trục</th>
-                    <th>a (mm)</th>
-                    <th>α (°)</th>
-                    <th>d (mm)</th>
-                    <th>θ₀ (°)</th>
-                    <th>Min°</th>
-                    <th>Max°</th>
-                  </tr>
-                </thead>
-                <tbody id="dh-table-body"></tbody>
-              </table>
-            </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;">
-              <label style="font-size:11px;color:var(--accent);cursor:pointer;display:flex;align-items:center;gap:5px;">
-                <input type="checkbox" id="chk-show-dh-axes"> Hiện trục khớp DH trên 3D
-              </label>
-              <button id="btn-save-dh" class="btn btn-primary">💾 Lưu Bảng DH</button>
-            </div>
-            <div id="dh-reach-summary" class="hw-pos-bar" style="margin-top:4px;font-size:10.5px;">
-              <span>Kích thước tham khảo:</span>
-              <span id="dh-reach-text" style="color:var(--accent);">--</span>
-            </div>
           </div>
 
-          <div class="section-card">
-            <div class="section-title"><span>TCP Offset (Đầu công tác)</span></div>
-            <p class="section-hint">Độ lệch từ mặt bích J6 đến mũi công cụ (Gripper / Đầu kẹp).</p>
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
-              <div><label style="font-size:10px;color:#f87171;">X (mm)</label><input type="number" id="tcp-off-x" class="num-input" style="width:100%;" value="0" step="1"></div>
-              <div><label style="font-size:10px;color:#4ade80;">Y (mm)</label><input type="number" id="tcp-off-y" class="num-input" style="width:100%;" value="0" step="1"></div>
-              <div><label style="font-size:10px;color:#60a5fa;">Z (mm)</label><input type="number" id="tcp-off-z" class="num-input" style="width:100%;" value="65" step="1"></div>
-              <div><label style="font-size:10px;color:var(--text-dim);">Roll (°)</label><input type="number" id="tcp-off-roll" class="num-input" style="width:100%;" value="0" step="1"></div>
-              <div><label style="font-size:10px;color:var(--text-dim);">Pitch (°)</label><input type="number" id="tcp-off-pitch" class="num-input" style="width:100%;" value="0" step="1"></div>
-              <div><label style="font-size:10px;color:var(--text-dim);">Yaw (°)</label><input type="number" id="tcp-off-yaw" class="num-input" style="width:100%;" value="0" step="1"></div>
-            </div>
-            <button id="btn-apply-tcp" class="btn btn-primary" style="width:100%;justify-content:center;">💾 Áp dụng & Lưu TCP</button>
-          </div>
-        </div>
-
-        <!-- 3. ĐIỀU KHIỂN (FK / IK / SAFETY TOGGLE) -->
-        <div id="ws-pane-control" class="ws-pane" style="display:none;">
-          <!-- RÕ RÀNG: Công tắc an toàn gửi lệnh thực tế -->
-          <label class="hw-safety-card" for="chk-sync-hw-jog">
-            <div class="hw-safety-info">
-              <span class="hw-safety-title">Gửi lệnh chạy thực tế (Live Jog)</span>
-              <span class="hw-safety-sub" id="hw-safety-sub">Tắt — kéo mô phỏng không làm robot thật chạy</span>
-            </div>
-            <span class="toggle-switch">
-              <input type="checkbox" id="chk-sync-hw-jog">
-              <span class="toggle-slider"></span>
-            </span>
-          </label>
-
+          <!-- FK Joint Jog -->
           <div class="section-card">
             <div class="section-title collapsible-header">
-              <span>▼ Động Học Thuận (J1 – J6)</span>
+              <span>▼ Jog Từng Khớp FK (J1 – J6)</span>
               <button id="btn-home-robot" class="btn" style="padding:3px 8px;font-size:10.5px;">⌂ Về Home</button>
             </div>
             <div class="section-body">
@@ -216,22 +224,77 @@
                 <span style="font-size:11px;color:var(--text-dim);">Bước chỉnh (°)</span>
                 <div style="display:flex;gap:3px;">
                   <button type="button" class="btn fk-step-btn" data-step="10" style="padding:2px 7px;font-size:10.5px;">10</button>
+                  <button type="button" class="btn fk-step-btn" data-step="5" style="padding:2px 7px;font-size:10.5px;">5</button>
                   <button type="button" class="btn btn-primary fk-step-btn" data-step="1" style="padding:2px 7px;font-size:10.5px;">1</button>
                   <button type="button" class="btn fk-step-btn" data-step="0.1" style="padding:2px 7px;font-size:10.5px;">0.1</button>
-                  <button type="button" class="btn fk-step-btn" data-step="0.01" style="padding:2px 7px;font-size:10.5px;">0.01</button>
                 </div>
               </div>
               <div class="slider-group" id="fk-sliders-container"></div>
-              <div class="hw-pos-bar" style="margin-top:8px;">
-                <span>Phản hồi mạch:</span>
-                <span id="hw-joints-readout">--</span>
+              <div class="hw-pos-bar" style="margin-top:8px;flex-wrap:wrap;gap:4px;">
+                <span>Phản hồi mạch (quy đổi App):</span>
+                <span id="hw-joints-readout" style="color:#38bdf8;">--</span>
               </div>
             </div>
           </div>
 
+          <!-- MỚI: Chuẩn phần mềm điều khiển Robot - Jog Tịnh Tiến/Xoay theo Hệ Đế / Đầu Kẹp Tool / Bàn Gá User -->
           <div class="section-card">
             <div class="section-title collapsible-header">
-              <span>▼ Động Học Nghịch (TCP XYZ / RPY)</span>
+              <span>▼ Jog Không Gian (Base / Tool / User)</span>
+            </div>
+            <div class="section-body">
+              <div style="display:flex;gap:5px;align-items:center;margin-bottom:7px;">
+                <span style="font-size:10.5px;color:var(--text-dim);white-space:nowrap;">Hệ tọa độ:</span>
+                <select id="jog-frame-select" class="num-input" style="flex:1;text-align:left;font-weight:600;color:var(--accent);">
+                  <option value="base" selected>🌐 Hệ Đế (World / Base)</option>
+                  <option value="tool">🔧 Hệ Đầu Kẹp (Tool TCP)</option>
+                  <option value="user">📐 Hệ Bàn Gá (User Frame)</option>
+                </select>
+              </div>
+
+              <div id="user-frame-config-box" style="display:none;margin-bottom:7px;padding:6px;border-radius:6px;background:rgba(56,189,248,0.07);border:1px dashed rgba(56,189,248,0.3);">
+                <div style="font-size:10px;color:var(--accent);margin-bottom:4px;font-weight:600;">Gốc Bàn Gá User Frame (so với Đế):</div>
+                <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;">
+                  <div><label style="font-size:9px;">X</label><input type="number" id="uf-x" class="num-input" style="width:100%;" value="150"></div>
+                  <div><label style="font-size:9px;">Y</label><input type="number" id="uf-y" class="num-input" style="width:100%;" value="0"></div>
+                  <div><label style="font-size:9px;">Z</label><input type="number" id="uf-z" class="num-input" style="width:100%;" value="0"></div>
+                  <div><label style="font-size:9px;">Rz°</label><input type="number" id="uf-rz" class="num-input" style="width:100%;" value="0"></div>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <span style="font-size:10.5px;color:var(--text-dim);">Bước (mm / °):</span>
+                <div style="display:flex;gap:3px;">
+                  <button type="button" class="btn cart-step-btn" data-mm="1" data-deg="1" style="padding:2px 6px;font-size:10px;">1</button>
+                  <button type="button" class="btn cart-step-btn" data-mm="5" data-deg="2" style="padding:2px 6px;font-size:10px;">5</button>
+                  <button type="button" class="btn btn-primary cart-step-btn" data-mm="10" data-deg="5" style="padding:2px 6px;font-size:10px;">10</button>
+                  <button type="button" class="btn cart-step-btn" data-mm="25" data-deg="15" style="padding:2px 6px;font-size:10px;">25</button>
+                </div>
+              </div>
+
+              <div class="cart-jog-grid">
+                <button type="button" class="btn cart-jog-btn x-axis" data-axis="x" data-dir="-1">−X</button>
+                <button type="button" class="btn cart-jog-btn x-axis" data-axis="x" data-dir="1">+X</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="rx" data-dir="-1">−Rx</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="rx" data-dir="1">+Rx</button>
+
+                <button type="button" class="btn cart-jog-btn y-axis" data-axis="y" data-dir="-1">−Y</button>
+                <button type="button" class="btn cart-jog-btn y-axis" data-axis="y" data-dir="1">+Y</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="ry" data-dir="-1">−Ry</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="ry" data-dir="1">+Ry</button>
+
+                <button type="button" class="btn cart-jog-btn z-axis" data-axis="z" data-dir="-1">−Z</button>
+                <button type="button" class="btn cart-jog-btn z-axis" data-axis="z" data-dir="1">+Z</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="rz" data-dir="-1">−Rz</button>
+                <button type="button" class="btn cart-jog-btn rot-axis" data-axis="rz" data-dir="1">+Rz</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- IK Absolute Pose -->
+          <div class="section-card">
+            <div class="section-title collapsible-header">
+              <span>▼ Tọa Độ Đích IK (TCP XYZ / RPY)</span>
             </div>
             <div class="section-body">
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
@@ -251,7 +314,7 @@
         <!-- 4. CÀI ĐẶT -->
         <div id="ws-pane-settings" class="ws-pane" style="display:none;">
           <div class="section-card">
-            <div class="section-title"><span>Tránh Vật Cản (RRT-Connect)</span></div>
+            <div class="section-title"><span>Tránh Vật Cản (RRT-Connect & OBB)</span></div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
               <div>
                 <label style="font-size:10.5px;color:var(--text-dim);">Lề an toàn (mm)</label>
@@ -340,20 +403,41 @@
       </div>
     </aside>
 
-    <div class="panel-resizer" id="resizer-left"><div class="resizer-grip"></div></div>
+    <div class="panel-resizer" id="resizer-left" title="Kéo để thay đổi bề rộng cột trái (Nhấp đúp để thu gọn)"><div class="resizer-grip"></div></div>
 
     <!-- 3D VIEWPORT -->
     <main class="viewport-wrapper" id="viewport-wrapper">
       <button id="btn-toggle-left" class="panel-collapse-btn left" title="Thu gọn / Mở rộng bảng trái">◀</button>
       <button id="btn-toggle-right" class="panel-collapse-btn right" title="Thu gọn / Mở rộng bảng phải" style="display:none;">▶</button>
 
-      <div class="viewport-overlay">
-        <button id="btn-gizmo-translate" class="btn active" title="Dịch chuyển (W)">Dịch</button>
-        <button id="btn-gizmo-rotate" class="btn" title="Xoay (E)">Xoay</button>
+      <!-- OPEN ARCHITECTURE TEMPLATE PREVIEW CARD (FOR SCARA / PALLETIZING / DELTA / 7-DOF) -->
+      <div id="arch-template-overlay" class="arch-template-overlay" style="display:none;">
+        <div class="arch-template-card">
+          <div class="arch-template-header">
+            <div>
+              <span class="arch-template-badge" id="arch-tpl-badge">KIẾN TRÚC MỞ RỘNG</span>
+              <h3 id="arch-tpl-title">SCARA 4 Trục (RRPR)</h3>
+            </div>
+            <button type="button" id="btn-arch-back-6dof" class="btn btn-primary">↩ Về Cánh Tay 6 Trục</button>
+          </div>
+          <p id="arch-tpl-desc" class="section-hint" style="font-size:12px;margin-bottom:10px;"></p>
+          <div id="arch-tpl-joints" class="arch-joint-chain"></div>
+          <div id="arch-tpl-params" class="arch-params-grid"></div>
+          <div class="arch-tpl-note">
+            💡 <b>Trạng thái lộ trình:</b> Khung dữ liệu khớp, hệ trục Z-up và chuẩn gói <code>.robot.json</code> đã được thiết kế mở sẵn cho dòng robot này. Hiện tại phần mềm đang tập trung tối đa độ chính xác cho tab <b>Cánh Tay 6 Trục (6-DOF)</b> theo đúng định hướng của bạn.
+          </div>
+        </div>
+      </div>
+
+      <!-- FLOATING VIEWPORT TOOLBAR -->
+      <div class="viewport-overlay" id="viewport-toolbar">
+        <button id="btn-gizmo-universal" class="btn active" title="Hiện đồng thời Mũi tên Kéo + Vòng Xoay theo trục (Q)">Kéo + Xoay</button>
+        <button id="btn-gizmo-translate" class="btn" title="Chỉ Dịch chuyển (W)">Dịch</button>
+        <button id="btn-gizmo-rotate" class="btn" title="Chỉ Xoay (E)">Xoay</button>
         <button id="btn-gizmo-scale" class="btn" title="Scale (R)">Scale</button>
         <button id="btn-gizmo-hide" class="btn" title="Ẩn Gizmo">Ẩn</button>
         <span style="border-left:1px solid var(--border);height:16px;margin:0 2px;"></span>
-        <button id="btn-measure-tool" class="btn" title="Đo kích thước 3D (Click 2 điểm)">📏 Đo 3D</button>
+        <button id="btn-measure-tool" class="btn" title="Đo kích thước 3D (Click 2 điểm / cạnh / mặt)">📏 Đo 3D</button>
         <span style="border-left:1px solid var(--border);height:16px;margin:0 2px;"></span>
         <button id="btn-cam-iso" class="btn" title="ISO (0)">ISO</button>
         <button id="btn-cam-top" class="btn" title="Top (7)">Top</button>
@@ -374,8 +458,8 @@
         <button id="btn-cam-proj" class="btn" title="Đổi phối cảnh / trực giao">Persp</button>
         <span style="border-left:1px solid var(--border);height:16px;margin:0 2px;"></span>
         <div class="vp-popover-wrap" id="vp-display-popover">
-          <button id="btn-display-menu" class="btn" title="Chế độ hiển thị & Độ mờ">Hiển thị ▾</button>
-          <div class="vp-popover">
+          <button id="btn-display-menu" class="btn" title="Chế độ hiển thị, cỡ Gizmo & độ mờ">Hiển thị & Cỡ ▾</button>
+          <div class="vp-popover" style="min-width:235px;">
             <div style="font-size:10px;color:var(--text-dim);font-weight:700;">CHẾ ĐỘ HIỂN THỊ</div>
             <div class="vp-popover-grid">
               <button id="btn-render-shaded" class="btn active">Đặc</button>
@@ -389,6 +473,13 @@
               </div>
               <input type="range" id="slider-global-opacity" min="10" max="100" step="5" value="100" style="width:100%;">
             </div>
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-dim);margin-bottom:3px;">
+                <span>Kích thước trục kéo Gizmo</span>
+                <span id="lbl-gizmo-size" style="color:var(--accent);">0.75x</span>
+              </div>
+              <input type="range" id="slider-gizmo-size" min="0.35" max="1.5" step="0.05" value="0.75" style="width:100%;">
+            </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;">
               <input type="checkbox" id="chk-show-grid" checked> Hiện lưới sàn (Grid)
             </label>
@@ -399,9 +490,10 @@
         </div>
       </div>
 
-      <div id="measure-readout" class="measure-panel" style="display:none;">
-        <div class="measure-header">
-          <span style="color:#fbbf24;font-weight:700;font-size:11.5px;">📏 DIMENSION 3D</span>
+      <!-- DRAGGABLE & RESIZABLE 3D DIMENSION PANEL -->
+      <div id="measure-readout" class="measure-panel floating-resizable" style="display:none;">
+        <div class="measure-header floating-drag-handle" title="Giữ chuột để kéo di chuyển hộp Đo 3D">
+          <span style="color:#fbbf24;font-weight:700;font-size:11.5px;">⠿ 📏 DIMENSION 3D</span>
           <div style="display:flex;align-items:center;gap:5px;">
             <button id="btn-measure-clear" class="btn" style="padding:2px 7px;font-size:10px;" title="Xóa toàn bộ số đo">Xóa hết</button>
             <button id="btn-measure-close" class="btn" style="padding:2px 6px;font-size:10.5px;" title="Đóng bảng đo">✕</button>
@@ -411,8 +503,8 @@
         <div class="measure-mode-bar">
           <button type="button" id="btn-meas-mode-auto" class="active" title="Tự động bắt Điểm / Cạnh / Mặt">Tự động</button>
           <button type="button" id="btn-meas-mode-point" title="Chọn Điểm / Đỉnh">Điểm</button>
-          <button type="button" id="btn-meas-mode-edge" title="Chọn Cạnh (đo dài hoặc khoảng cách giữa 2 cạnh)">Cạnh</button>
-          <button type="button" id="btn-meas-mode-face" title="Chọn Mặt phẳng (đo diện tích, góc, hoặc khoảng cách 2 mặt)">Mặt</button>
+          <button type="button" id="btn-meas-mode-edge" title="Chọn Cạnh">Cạnh</button>
+          <button type="button" id="btn-meas-mode-face" title="Chọn Mặt phẳng">Mặt</button>
         </div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--text-dim);margin-bottom:5px;">
@@ -440,120 +532,198 @@
         </div>
       </div>
 
-      <!-- FLOATING 3D PART INSPECTOR -->
-      <div class="part-inspector-floating" id="part-inspector-box" style="display:none;">
-        <div class="inspector-header">
+      <!-- COMPACT DRAGGABLE FLOATING DH & TCP WINDOW (WIDE HORIZONTAL LAYOUT - NO SIDEBAR STRETCHING!) -->
+      <div id="dh-floating-panel" class="dh-floating-panel" style="display:none;">
+        <div class="dh-floating-header floating-drag-handle" title="Giữ chuột để kéo di chuyển bảng DH tới vị trí bất kỳ">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="color:#38bdf8;font-weight:700;font-size:12px;">⠿ 📐 BẢNG DH &amp; TCP</span>
+            <div class="dh-subtabs">
+              <button type="button" id="btn-dhsub-table" class="dh-subtab active">Chuỗi Khớp J1–J6</button>
+              <button type="button" id="btn-dhsub-tcp" class="dh-subtab">Đầu Kẹp TCP</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button type="button" id="btn-min-dh-panel" class="inspector-close" title="Thu nhỏ / Mở rộng">−</button>
+            <button type="button" id="btn-close-dh-panel" class="inspector-close" title="Đóng bảng DH">✕</button>
+          </div>
+        </div>
+
+        <div id="dh-floating-body">
+          <!-- Sub-pane 1: Full 8-Column Wide DH Table (Zero horizontal scroll!) -->
+          <div id="dh-subpane-table">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px;flex-wrap:wrap;">
+              <div id="dh-reach-summary" style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);">
+                Tầm với: <strong id="dh-reach-text" style="color:var(--accent);">--</strong>
+              </div>
+              <div style="display:flex;gap:5px;">
+                <button id="btn-auto-dh-from-parts" class="btn btn-success" style="padding:3px 9px;font-size:10.5px;" title="Đọc vị trí gốc hiện tại của từng Part đã kéo thả và cập nhật ngược vào Bảng DH">⚡ Cập nhật DH từ Joint 3D</button>
+                <button id="btn-reset-dh" class="btn" style="padding:3px 8px;font-size:10.5px;">Mặc định</button>
+              </div>
+            </div>
+
+            <div class="dh-table-wrapper">
+              <table class="dh-table dh-table-wide" id="dh-editor-table">
+                <thead>
+                  <tr>
+                    <th>Khớp</th>
+                    <th>Trục</th>
+                    <th>a (mm)</th>
+                    <th>α (°)</th>
+                    <th>d (mm)</th>
+                    <th>θ₀ (°)</th>
+                    <th>Min (°)</th>
+                    <th>Max (°)</th>
+                  </tr>
+                </thead>
+                <tbody id="dh-table-body"></tbody>
+              </table>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+              <label style="font-size:11px;color:var(--accent);cursor:pointer;display:flex;align-items:center;gap:5px;">
+                <input type="checkbox" id="chk-show-dh-axes"> Hiện trục khớp DH tham chiếu trên 3D
+              </label>
+              <button id="btn-save-dh" class="btn btn-primary" style="padding:5px 12px;">💾 Lưu Bảng DH</button>
+            </div>
+          </div>
+
+          <!-- Sub-pane 2: TCP Offset -->
+          <div id="dh-subpane-tcp" style="display:none;">
+            <p class="section-hint" style="margin-bottom:8px;">Độ lệch từ tâm mặt bích J6 đến mũi công cụ thực tế (Gripper / Mỏ hàn / Đầu hút):</p>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:10px;">
+              <div><label style="font-size:10px;color:#f87171;">X (mm)</label><input type="number" id="tcp-off-x" class="num-input" style="width:100%;" value="0" step="1"></div>
+              <div><label style="font-size:10px;color:#4ade80;">Y (mm)</label><input type="number" id="tcp-off-y" class="num-input" style="width:100%;" value="0" step="1"></div>
+              <div><label style="font-size:10px;color:#60a5fa;">Z (mm)</label><input type="number" id="tcp-off-z" class="num-input" style="width:100%;" value="65" step="1"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Roll (°)</label><input type="number" id="tcp-off-roll" class="num-input" style="width:100%;" value="0" step="1"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Pitch (°)</label><input type="number" id="tcp-off-pitch" class="num-input" style="width:100%;" value="0" step="1"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Yaw (°)</label><input type="number" id="tcp-off-yaw" class="num-input" style="width:100%;" value="0" step="1"></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button id="btn-apply-tcp" class="btn btn-primary">💾 Áp dụng &amp; Lưu TCP</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- DRAGGABLE & RESIZABLE FLOATING 3D PART INSPECTOR -->
+      <div class="part-inspector-floating floating-resizable" id="part-inspector-box" style="display:none;">
+        <div class="inspector-header floating-drag-handle" title="Giữ chuột để kéo hộp Inspector tới vị trí bất kỳ">
           <div>
-            <span class="inspector-badge" id="insp-part-badge">GỐC RIÊNG CỦA PART</span>
+            <span class="inspector-badge" id="insp-part-badge">⠿ GỐC RIÊNG CỦA PART</span>
             <h4 id="insp-part-title">Part 0: Đế Robot (Base)</h4>
           </div>
-          <button id="btn-close-inspector" class="inspector-close">✕</button>
-        </div>
-
-        <div class="inspector-stl-bar">
-          <div style="overflow:hidden;">
-            <div id="insp-stl-filename" style="font-size:11px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Chưa gắn file STL</div>
-            <div id="insp-stl-bounds" style="font-size:9.5px;font-family:var(--font-mono);color:var(--text-dim);"></div>
-          </div>
-          <div style="display:flex;gap:4px;flex-shrink:0;">
-            <button id="btn-insp-import-stl" class="btn btn-primary" style="padding:3px 7px;font-size:10.5px;">STL...</button>
-            <button id="btn-insp-reset-part" class="btn btn-danger" style="padding:3px 7px;font-size:10.5px;">Xóa</button>
+          <div style="display:flex;gap:3px;">
+            <button type="button" id="btn-min-inspector" class="inspector-close" title="Thu nhỏ / Mở rộng">−</button>
+            <button type="button" id="btn-close-inspector" class="inspector-close" title="Đóng">✕</button>
           </div>
         </div>
 
-        <div id="insp-frame-switch-wrap">
-          <div class="segmented-mini">
-            <button type="button" id="btn-insp-frame-ref" class="active">Ref (0, 0, 0)</button>
-            <button type="button" id="btn-insp-frame-parent">Theo J trước</button>
+        <div id="inspector-body-wrap">
+          <div class="inspector-stl-bar">
+            <div style="overflow:hidden;">
+              <div id="insp-stl-filename" style="font-size:11px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Chưa gắn file STL</div>
+              <div id="insp-stl-bounds" style="font-size:9.5px;font-family:var(--font-mono);color:var(--text-dim);"></div>
+            </div>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <button id="btn-insp-import-stl" class="btn btn-primary" style="padding:3px 7px;font-size:10.5px;">STL...</button>
+              <button id="btn-insp-reset-part" class="btn btn-danger" style="padding:3px 7px;font-size:10.5px;">Xóa</button>
+            </div>
           </div>
-          <label id="insp-cascade-wrap" style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:#7dd3fc;cursor:pointer;margin-bottom:6px;padding:4px 7px;border-radius:5px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);">
-            <input type="checkbox" id="chk-insp-cascade-children" checked>
-            Kéo theo các khớp con (J<sub>i+1</sub>→J<sub>6</sub>)
-          </label>
-        </div>
 
-        <div class="inspector-section-label" id="insp-pos-label">Vị trí theo Gốc Ref (0, 0, 0)</div>
-        <div class="inspector-grid-3">
-          <div class="insp-field"><label style="color:#ff5252;">X (mm)</label><input type="number" id="insp-pos-x" class="num-input" step="1" value="0"></div>
-          <div class="insp-field"><label style="color:#4ade80;">Y (mm)</label><input type="number" id="insp-pos-y" class="num-input" step="1" value="0"></div>
-          <div class="insp-field"><label style="color:#38bdf8;">Z (mm)</label><input type="number" id="insp-pos-z" class="num-input" step="1" value="0"></div>
-          <div class="insp-field"><label style="color:#ff5252;">Rx (°)</label><input type="number" id="insp-rot-x" class="num-input" step="5" value="0"></div>
-          <div class="insp-field"><label style="color:#4ade80;">Ry (°)</label><input type="number" id="insp-rot-y" class="num-input" step="5" value="0"></div>
-          <div class="insp-field"><label style="color:#38bdf8;">Rz (°)</label><input type="number" id="insp-rot-z" class="num-input" step="5" value="0"></div>
-        </div>
-        <div id="insp-alt-frame-readout" class="alt-frame-readout" style="display:none;"></div>
+          <div id="insp-frame-switch-wrap">
+            <div class="segmented-mini">
+              <button type="button" id="btn-insp-frame-ref" class="active">Ref (0, 0, 0)</button>
+              <button type="button" id="btn-insp-frame-parent">Theo J trước</button>
+            </div>
+            <label id="insp-cascade-wrap" style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:#7dd3fc;cursor:pointer;margin-bottom:6px;padding:4px 7px;border-radius:5px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);">
+              <input type="checkbox" id="chk-insp-cascade-children" checked>
+              Kéo theo các khớp con (J<sub>i+1</sub>→J<sub>6</sub>)
+            </label>
+          </div>
 
-        <div id="insp-workcell-scale-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
-          <div class="inspector-section-label">Scale theo từng trục (X / Y / Z)</div>
+          <div class="inspector-section-label" id="insp-pos-label">Vị trí theo Gốc Ref (0, 0, 0)</div>
           <div class="inspector-grid-3">
-            <div class="insp-field"><label style="color:#ff5252;">Sx</label><input type="number" id="insp-scale-x" class="num-input" step="0.1" min="0.05" value="1.0"></div>
-            <div class="insp-field"><label style="color:#4ade80;">Sy</label><input type="number" id="insp-scale-y" class="num-input" step="0.1" min="0.05" value="1.0"></div>
-            <div class="insp-field"><label style="color:#38bdf8;">Sz</label><input type="number" id="insp-scale-z" class="num-input" step="0.1" min="0.05" value="1.0"></div>
+            <div class="insp-field"><label style="color:#ff5252;">X (mm)</label><input type="number" id="insp-pos-x" class="num-input" step="1" value="0"></div>
+            <div class="insp-field"><label style="color:#4ade80;">Y (mm)</label><input type="number" id="insp-pos-y" class="num-input" step="1" value="0"></div>
+            <div class="insp-field"><label style="color:#38bdf8;">Z (mm)</label><input type="number" id="insp-pos-z" class="num-input" step="1" value="0"></div>
+            <div class="insp-field"><label style="color:#ff5252;">Rx (°)</label><input type="number" id="insp-rot-x" class="num-input" step="5" value="0"></div>
+            <div class="insp-field"><label style="color:#4ade80;">Ry (°)</label><input type="number" id="insp-rot-y" class="num-input" step="5" value="0"></div>
+            <div class="insp-field"><label style="color:#38bdf8;">Rz (°)</label><input type="number" id="insp-rot-z" class="num-input" step="5" value="0"></div>
           </div>
-          <div style="display:flex;align-items:center;gap:7px;margin-top:6px;">
-            <span style="font-size:10px;color:var(--text-dim);white-space:nowrap;">Độ mờ</span>
-            <input type="range" id="insp-part-opacity" min="10" max="100" step="5" value="100" style="flex:1;">
-            <span id="insp-part-opacity-lbl" style="font-size:10px;font-family:var(--font-mono);color:var(--accent);width:32px;text-align:right;">100%</span>
-          </div>
-        </div>
+          <div id="insp-alt-frame-readout" class="alt-frame-readout" style="display:none;"></div>
 
-        <div id="insp-default-size-section" style="display:none;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
-          <div class="inspector-section-label" style="display:flex;justify-content:space-between;align-items:center;color:#38bdf8;">
-            <span>📐 Kích thước khối mặc định (mm)</span>
-            <button id="btn-insp-reset-block-size" class="btn btn-ghost" style="font-size:9.5px;padding:1px 5px;" title="Đưa về kích thước tự động theo DH">Mặc định</button>
+          <div id="insp-workcell-scale-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+            <div class="inspector-section-label">Scale theo từng trục (X / Y / Z)</div>
+            <div class="inspector-grid-3">
+              <div class="insp-field"><label style="color:#ff5252;">Sx</label><input type="number" id="insp-scale-x" class="num-input" step="0.1" min="0.05" value="1.0"></div>
+              <div class="insp-field"><label style="color:#4ade80;">Sy</label><input type="number" id="insp-scale-y" class="num-input" step="0.1" min="0.05" value="1.0"></div>
+              <div class="insp-field"><label style="color:#38bdf8;">Sz</label><input type="number" id="insp-scale-z" class="num-input" step="0.1" min="0.05" value="1.0"></div>
+            </div>
+            <div style="display:flex;align-items:center;gap:7px;margin-top:6px;">
+              <span style="font-size:10px;color:var(--text-dim);white-space:nowrap;">Độ mờ</span>
+              <input type="range" id="insp-part-opacity" min="10" max="100" step="5" value="100" style="flex:1;">
+              <span id="insp-part-opacity-lbl" style="font-size:10px;font-family:var(--font-mono);color:var(--accent);width:32px;text-align:right;">100%</span>
+            </div>
           </div>
-          <div style="margin-bottom:5px;">
-            <select id="insp-block-shape" class="num-input" style="width:100%;text-align:left;font-size:10.5px;">
-              <option value="auto">Tự động (chuẩn cánh tay 6-DOF)</option>
-              <option value="box">Khối hộp vuông</option>
-              <option value="cylinder">Khối trụ tròn</option>
+
+          <div id="insp-default-size-section" style="display:none;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+            <div class="inspector-section-label" style="display:flex;justify-content:space-between;align-items:center;color:#38bdf8;">
+              <span>📐 Kích thước khối mặc định (mm)</span>
+              <button id="btn-insp-reset-block-size" class="btn btn-ghost" style="font-size:9.5px;padding:1px 5px;" title="Đưa về kích thước tự động theo DH">Mặc định</button>
+            </div>
+            <div style="margin-bottom:5px;">
+              <select id="insp-block-shape" class="num-input" style="width:100%;text-align:left;font-size:10.5px;">
+                <option value="auto">Tự động (chuẩn cánh tay 6-DOF)</option>
+                <option value="box">Khối hộp vuông</option>
+                <option value="cylinder">Khối trụ tròn</option>
+              </select>
+            </div>
+            <div class="inspector-grid-3">
+              <div class="insp-field"><label style="color:var(--text-dim);">Rộng/ĐK</label><input type="number" id="insp-block-w" class="num-input" step="1" min="0" value="0"></div>
+              <div class="insp-field"><label style="color:var(--text-dim);">Dày/Sâu</label><input type="number" id="insp-block-d" class="num-input" step="1" min="0" value="0"></div>
+              <div class="insp-field"><label style="color:var(--text-dim);">Dài/Cao</label><input type="number" id="insp-block-h" class="num-input" step="1" min="0" value="0"></div>
+            </div>
+            <div style="font-size:9.5px;color:var(--text-dim);margin-top:3px;">Để <b>0</b> nếu muốn tự co giãn theo bảng DH.</div>
+          </div>
+
+          <div id="insp-cad-options-row" style="display:none;gap:5px;align-items:center;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+            <select id="insp-up-axis" class="num-input" style="width:74px;text-align:left;font-size:10px;" title="Trục hướng lên khi xuất STL từ CAD">
+              <option value="z" selected>CAD: Z-lên</option>
+              <option value="y">CAD: Y-lên</option>
+            </select>
+            <select id="insp-align-mode" class="num-input" style="flex:1;text-align:left;font-size:10px;">
+              <option value="cad" selected>Gốc CAD</option>
+              <option value="bottom">Tâm đáy</option>
+              <option value="center">Tâm giữa</option>
             </select>
           </div>
-          <div class="inspector-grid-3">
-            <div class="insp-field"><label style="color:var(--text-dim);">Rộng/ĐK</label><input type="number" id="insp-block-w" class="num-input" step="1" min="0" value="0"></div>
-            <div class="insp-field"><label style="color:var(--text-dim);">Dày/Sâu</label><input type="number" id="insp-block-d" class="num-input" step="1" min="0" value="0"></div>
-            <div class="insp-field"><label style="color:var(--text-dim);">Dài/Cao</label><input type="number" id="insp-block-h" class="num-input" step="1" min="0" value="0"></div>
+
+          <details id="insp-pivot-section" style="display:none;margin-top:7px;padding-top:6px;border-top:1px dashed var(--border);">
+            <summary style="cursor:pointer;font-size:10px;color:#fbbf24;font-weight:600;margin-bottom:5px;">Nâng cao: Chỉnh gốc STL (Pivot)</summary>
+            <div class="inspector-grid-3">
+              <div class="insp-field"><label style="color:#ff5252;">ΔX</label><input type="number" id="insp-pivot-x" class="num-input" step="1" value="0"></div>
+              <div class="insp-field"><label style="color:#4ade80;">ΔY</label><input type="number" id="insp-pivot-y" class="num-input" step="1" value="0"></div>
+              <div class="insp-field"><label style="color:#38bdf8;">ΔZ</label><input type="number" id="insp-pivot-z" class="num-input" step="1" value="0"></div>
+              <div class="insp-field"><label style="color:#ff5252;">ΔRx</label><input type="number" id="insp-pivot-rx" class="num-input" step="5" value="0"></div>
+              <div class="insp-field"><label style="color:#4ade80;">ΔRy</label><input type="number" id="insp-pivot-ry" class="num-input" step="5" value="0"></div>
+              <div class="insp-field"><label style="color:#38bdf8;">ΔRz</label><input type="number" id="insp-pivot-rz" class="num-input" step="5" value="0"></div>
+            </div>
+          </details>
+
+          <div id="insp-rot-axis-row" style="display:flex;gap:6px;align-items:center;margin-top:6px;background:var(--warning-soft);border:1px solid rgba(245,158,11,0.35);border-radius:6px;padding:4px 7px;">
+            <span style="font-size:10.5px;color:#fbbf24;font-weight:600;white-space:nowrap;">Trục quay:</span>
+            <select id="insp-rot-axis" class="num-input" style="flex:1;text-align:left;color:#fbbf24;font-weight:700;">
+              <option value="x">X (Đỏ)</option>
+              <option value="y">Y (Xanh lá)</option>
+              <option value="z" selected>Z (Xanh dương)</option>
+            </select>
           </div>
-          <div style="font-size:9.5px;color:var(--text-dim);margin-top:3px;">Để <b>0</b> nếu muốn tự co giãn theo bảng DH. Lưu vào model riêng.</div>
-        </div>
 
-        <div id="insp-cad-options-row" style="display:none;gap:5px;align-items:center;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
-          <select id="insp-up-axis" class="num-input" style="width:74px;text-align:left;font-size:10px;" title="Trục hướng lên khi xuất STL từ CAD">
-            <option value="z" selected>CAD: Z-lên</option>
-            <option value="y">CAD: Y-lên</option>
-          </select>
-          <select id="insp-align-mode" class="num-input" style="flex:1;text-align:left;font-size:10px;">
-            <option value="cad" selected>Gốc CAD</option>
-            <option value="bottom">Tâm đáy</option>
-            <option value="center">Tâm giữa</option>
-          </select>
-        </div>
-
-        <details id="insp-pivot-section" style="display:none;margin-top:7px;padding-top:6px;border-top:1px dashed var(--border);">
-          <summary style="cursor:pointer;font-size:10px;color:#fbbf24;font-weight:600;margin-bottom:5px;">Nâng cao: Chỉnh gốc STL (Pivot)</summary>
-          <div class="inspector-grid-3">
-            <div class="insp-field"><label style="color:#ff5252;">ΔX</label><input type="number" id="insp-pivot-x" class="num-input" step="1" value="0"></div>
-            <div class="insp-field"><label style="color:#4ade80;">ΔY</label><input type="number" id="insp-pivot-y" class="num-input" step="1" value="0"></div>
-            <div class="insp-field"><label style="color:#38bdf8;">ΔZ</label><input type="number" id="insp-pivot-z" class="num-input" step="1" value="0"></div>
-            <div class="insp-field"><label style="color:#ff5252;">ΔRx</label><input type="number" id="insp-pivot-rx" class="num-input" step="5" value="0"></div>
-            <div class="insp-field"><label style="color:#4ade80;">ΔRy</label><input type="number" id="insp-pivot-ry" class="num-input" step="5" value="0"></div>
-            <div class="insp-field"><label style="color:#38bdf8;">ΔRz</label><input type="number" id="insp-pivot-rz" class="num-input" step="5" value="0"></div>
+          <div style="display:flex;gap:5px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+            <button id="btn-insp-snap-origin" class="btn" style="flex:1;justify-content:center;font-size:10.5px;">Về (0,0,0)</button>
+            <button id="btn-insp-snap-dh" class="btn" style="flex:1;justify-content:center;font-size:10.5px;">Về DH</button>
+            <button id="btn-insp-save-part" class="btn btn-success" style="font-size:10.5px;">Lưu</button>
           </div>
-        </details>
-
-        <div id="insp-rot-axis-row" style="display:flex;gap:6px;align-items:center;margin-top:6px;background:var(--warning-soft);border:1px solid rgba(245,158,11,0.35);border-radius:6px;padding:4px 7px;">
-          <span style="font-size:10.5px;color:#fbbf24;font-weight:600;white-space:nowrap;">Trục quay:</span>
-          <select id="insp-rot-axis" class="num-input" style="flex:1;text-align:left;color:#fbbf24;font-weight:700;">
-            <option value="x">X (Đỏ)</option>
-            <option value="y">Y (Xanh lá)</option>
-            <option value="z" selected>Z (Xanh dương)</option>
-          </select>
-        </div>
-
-        <div style="display:flex;gap:5px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
-          <button id="btn-insp-snap-origin" class="btn" style="flex:1;justify-content:center;font-size:10.5px;">Về (0,0,0)</button>
-          <button id="btn-insp-snap-dh" class="btn" style="flex:1;justify-content:center;font-size:10.5px;">Về DH</button>
-          <button id="btn-insp-save-part" class="btn btn-success" style="font-size:10.5px;">Lưu</button>
         </div>
       </div>
 
@@ -561,25 +731,34 @@
 
       <div class="status-badge">
         <div id="hud-status-dot" class="status-dot"></div>
-        <span id="hud-mode-pill" class="mode-pill">SIM ONLY</span>
         <span id="hud-status-text">Sẵn sàng</span>
         <span style="color:var(--border-strong);">|</span>
         <span id="hud-tcp-coords" style="font-family:var(--font-mono);font-size:11px;color:var(--accent);">TCP: 0.0, 0.0, 0.0</span>
       </div>
     </main>
 
-    <div class="panel-resizer" id="resizer-right" style="display:none;"><div class="resizer-grip"></div></div>
+    <div class="panel-resizer" id="resizer-right" style="display:none;" title="Kéo để thay đổi bề rộng cột phải (Nhấp đúp để thu gọn)"><div class="resizer-grip"></div></div>
 
-    <!-- RIGHT SIDEBAR (WORKSPACE 3: TRAJECTORY, AVOIDANCE & TERMINAL) -->
+    <!-- RIGHT SIDEBAR (TRAJECTORY OLP, DRAG-AND-DROP WAYPOINTS, WORKCELL & TERMINAL) -->
     <aside class="side-panel right-panel" id="right-panel" style="display:none;">
       <div class="panel-content">
         <!-- Kịch bản quỹ đạo -->
         <div class="section-card">
           <div class="section-title collapsible-header">
-            <span>▼ Quỹ Đạo (OLP Program)</span>
-            <span id="waypoint-count" style="font-size:10.5px;color:var(--accent);">0 điểm</span>
+            <span>▼ Chương Trình Quỹ Đạo (OLP)</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button type="button" id="btn-motion-guide" class="btn btn-ghost" style="padding:1px 6px;font-size:10px;color:#fbbf24;border:1px solid rgba(245,158,11,0.35);" title="Xem giải thích MoveJ, MoveL, MoveC">? MoveJ/L/C</button>
+              <span id="waypoint-count" style="font-size:10.5px;color:var(--accent);">0 Điểm</span>
+            </div>
           </div>
           <div class="section-body">
+            <!-- Bảng giải thích nhanh MoveJ / MoveL / MoveC ngay trong App -->
+            <div id="motion-guide-box" class="motion-guide-box" style="display:none;">
+              <div><b style="color:#38bdf8;">MoveJ (Joint):</b> Đi nhanh nhất từ A→B bằng cách quay đều các khớp. Mũi công cụ đi theo <i>đường cong tự nhiên</i>. Dùng khi di chuyển tự do trong không trung.</div>
+              <div style="margin-top:4px;"><b style="color:#34d399;">MoveL (Linear):</b> Ép mũi công cụ (TCP) đi theo <i>đường thẳng tắp</i> từ A→B. Dùng khi hạ xuống gắp vật, hàn đường thẳng, rút ra khỏi khuôn.</div>
+              <div style="margin-top:4px;"><b style="color:#c084fc;">MoveC (Circular):</b> Ép mũi TCP lượn theo <i>cung tròn đi qua 3 điểm</i>: Điểm trước → <b>Điểm uốn (Via)</b> → Điểm đích. Dùng khi bôi keo/hàn bo góc tròn hoặc lượn vòng qua mép phôi.</div>
+            </div>
+
             <div style="display:flex;gap:4px;margin-bottom:8px;">
               <select id="saved-trajectory-select" class="num-input" style="flex:1;text-align:left;font-size:11px;">
                 <option value="">-- Quỹ đạo đã lưu (0) --</option>
@@ -589,32 +768,43 @@
               <button id="btn-delete-trajectory" class="btn btn-danger" style="padding:3px 7px;" title="Xóa quỹ đạo">✕</button>
             </div>
 
-            <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-bottom:8px;">
-              <button id="btn-add-movej" class="btn" style="justify-content:center;padding:5px 2px;font-size:10.5px;">+MoveJ</button>
-              <button id="btn-add-movel" class="btn" style="justify-content:center;padding:5px 2px;font-size:10.5px;">+MoveL</button>
-              <button id="btn-add-gripper-open" class="btn" style="justify-content:center;padding:5px 2px;font-size:10.5px;">Mở kẹp</button>
-              <button id="btn-add-gripper-close" class="btn" style="justify-content:center;padding:5px 2px;font-size:10.5px;">Đóng kẹp</button>
-              <button id="btn-add-wait" class="btn" style="justify-content:center;padding:5px 2px;font-size:10.5px;">Chờ</button>
+            <!-- 6 nút thêm lệnh nhanh (Bao gồm cả MoveC!) -->
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:4px;">
+              <button id="btn-add-movej" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(56,189,248,0.4);color:#7dd3fc;" title="Chuyển động khớp nhanh (đường cong tự nhiên)">+ MoveJ</button>
+              <button id="btn-add-movel" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Chuyển động đường thẳng TCP">+ MoveL</button>
+              <button id="btn-add-movec" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(192,132,252,0.45);color:#d8b4fe;" title="Chuyển động cung tròn qua điểm uốn Via">+ MoveC ⌒</button>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px;">
+              <button id="btn-add-gripper-open" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">🔓 Mở kẹp</button>
+              <button id="btn-add-gripper-close" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">🔒 Đóng kẹp</button>
+              <button id="btn-add-wait" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">⏱ Chờ (Dwell)</button>
             </div>
 
-            <div class="waypoint-list" id="waypoint-list"></div>
+            <div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;display:flex;justify-content:space-between;">
+              <span>Kéo <b>⋮⋮</b> để sắp xếp · <b>⟳</b> ghi đè vị trí · <b>✎</b> sửa lệnh</span>
+              <span id="stream-progress-label" style="color:var(--accent);font-family:var(--font-mono);"></span>
+            </div>
 
-            <!-- Chạy Mô Phỏng vs Thực Tế -->
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;">
+            <!-- Danh sách điểm có thanh kéo thay đổi chiều cao -->
+            <div class="waypoint-list" id="waypoint-list"></div>
+            <div class="vertical-resizer" id="resizer-waypoints" title="Kéo lên/xuống để mở rộng danh sách quỹ đạo"></div>
+
+            <!-- Chạy Mô Phỏng vs Thực Tế (Khóa liên động với Công tắc Chế độ trên Header!) -->
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
               <button id="btn-play-sim" class="btn btn-primary" style="justify-content:center;">▶ Chạy Mô Phỏng</button>
-              <button id="btn-play-real" class="btn btn-success" style="justify-content:center;">🤖 Chạy Thực Tế</button>
+              <button id="btn-play-real" class="btn btn-success" style="justify-content:center;" disabled title="Chuyển công tắc trên thanh đầu trang sang 🤖 THỰC TẾ để mở khóa chạy máy thật">🔒 Chạy Thực Tế</button>
             </div>
 
             <div style="display:flex;gap:5px;margin-top:6px;">
-              <button id="btn-check-collision" class="btn" style="flex:1;justify-content:center;" title="Kiểm tra va chạm & hiển thị khâu va chạm màu đỏ">🔍 Quét va chạm</button>
-              <button id="btn-auto-avoid" class="btn btn-warning" style="flex:1;justify-content:center;" title="Tự sinh đường đi né vật cản">🛡 Né vật cản</button>
+              <button id="btn-check-collision" class="btn" style="flex:1;justify-content:center;" title="Kiểm tra va chạm theo đúng quỹ đạo MoveJ/MoveL/MoveC & tự va chạm đế">🔍 Quét va chạm</button>
+              <button id="btn-auto-avoid" class="btn btn-warning" style="flex:1;justify-content:center;" title="Tự sinh đường đi né vật cản RRT-Connect">🛡 Né vật cản</button>
             </div>
 
             <div id="collision-report" class="collision-report" style="margin-top:6px;"></div>
 
             <div style="display:flex;gap:5px;margin-top:6px;">
-              <button id="btn-export-gcode" class="btn" style="flex:1;justify-content:center;">💾 G-code</button>
-              <button id="btn-stream-usb" class="btn" style="flex:1;justify-content:center;">⚡ Gửi USB</button>
+              <button id="btn-export-gcode" class="btn" style="flex:1;justify-content:center;">💾 Xuất G-code</button>
+              <button id="btn-stream-usb" class="btn" style="flex:1;justify-content:center;" disabled title="Chuyển sang chế độ 🤖 THỰC TẾ để truyền G-code qua USB">🔒 Gửi G-code</button>
               <button id="btn-clear-waypoints" class="btn btn-danger" style="padding:5px 9px;" title="Xóa toàn bộ điểm">🗑</button>
             </div>
 
@@ -631,7 +821,7 @@
           </div>
         </div>
 
-        <!-- Vật cản (Làm lại: hỗ trợ Hộp / Trụ / STL + lớp phủ an toàn) -->
+        <!-- Vật cản (Hộp OBB / Trụ / STL tách file nhẹ) -->
         <div class="section-card">
           <div class="section-title collapsible-header">
             <span>▼ Vật Cản (Workcell)</span>
@@ -645,13 +835,13 @@
               <button id="btn-add-prim-cyl" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">+ Trụ cản</button>
               <button id="btn-open-cad-modal" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">+ STL</button>
             </div>
-            <div id="workcell-objects-list" style="font-size:11px;color:var(--text-dim);max-height:130px;overflow-y:auto;">
+            <div id="workcell-objects-list" style="font-size:11px;color:var(--text-dim);max-height:140px;overflow-y:auto;">
               Chưa có vật cản nào.
             </div>
           </div>
         </div>
 
-        <!-- Terminal USB -->
+        <!-- Terminal USB (Có thanh kéo chỉnh chiều cao) -->
         <div class="section-card">
           <div class="section-title collapsible-header">
             <span>▼ Terminal STM32</span>
@@ -659,8 +849,9 @@
           </div>
           <div class="section-body">
             <div class="terminal-box" id="serial-terminal">
-              <div class="term-line"><span class="term-dir sys">[SYS]</span> <span class="term-msg">LAKRobo6 v3.0 sẵn sàng.</span></div>
+              <div class="term-line"><span class="term-dir sys">[SYS]</span> <span class="term-msg">LAKRobo6 Studio v3.2 sẵn sàng (Chế độ Mô Phỏng An Toàn).</span></div>
             </div>
+            <div class="vertical-resizer" id="resizer-terminal" title="Kéo lên/xuống để thay đổi chiều cao khung Terminal"></div>
             <div style="display:flex;gap:4px;margin-top:6px;">
               <input type="text" id="manual-gcode-input" class="num-input" style="flex:1;text-align:left;" placeholder="VD: M114, G28, M17...">
               <button id="btn-manual-send" class="btn btn-primary">Gửi</button>
@@ -702,11 +893,11 @@
   <!-- TOAST CONTAINER -->
   <div id="toast-container"></div>
 
-  <script src="js/viewport.js?v=3.0"></script>
-  <script src="js/robot.js?v=3.0"></script>
-  <script src="js/stl_manager.js?v=3.0"></script>
-  <script src="js/trajectory.js?v=3.0"></script>
-  <script src="js/serial.js?v=3.0"></script>
-  <script src="js/app.js?v=3.0"></script>
+  <script src="js/viewport.js?v=3.2"></script>
+  <script src="js/robot.js?v=3.2"></script>
+  <script src="js/stl_manager.js?v=3.2"></script>
+  <script src="js/trajectory.js?v=3.2"></script>
+  <script src="js/serial.js?v=3.2"></script>
+  <script src="js/app.js?v=3.2"></script>
 </body>
 </html>

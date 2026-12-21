@@ -19,6 +19,88 @@ class STLManager {
     this.setupListeners();
   }
 
+  _loadExternalPathMap() {
+    try {
+      const raw = localStorage.getItem('lakrobo6_model_ext_paths');
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  getModelExternalPath(modelId = null) {
+    const id = modelId || this.activeModelId;
+    const map = this._loadExternalPathMap();
+    return map[id] || null;
+  }
+
+  setModelExternalPath(modelId, filePath) {
+    const id = modelId || this.activeModelId;
+    const map = this._loadExternalPathMap();
+    if (filePath) {
+      map[id] = filePath;
+      const lastSlash = Math.max(String(filePath).lastIndexOf('\\'), String(filePath).lastIndexOf('/'));
+      if (lastSlash > 0) {
+        try { localStorage.setItem('lakrobo6_last_save_dir', String(filePath).slice(0, lastSlash)); } catch (_) {}
+      }
+    } else {
+      delete map[id];
+    }
+    try {
+      localStorage.setItem('lakrobo6_model_ext_paths', JSON.stringify(map));
+    } catch (_) {}
+    this.refreshSavePathHint();
+  }
+
+  refreshSavePathHint() {
+    const hint = document.getElementById('model-save-path-hint');
+    if (!hint) return;
+    const p = this.getModelExternalPath(this.activeModelId);
+    if (p) {
+      hint.style.color = 'var(--success)';
+      hint.textContent = `📁 Đã lưu tại: ${p}`;
+    } else {
+      hint.style.color = 'var(--text-dim)';
+      hint.textContent = '📁 Chưa chọn thư mục lưu — Bấm "Lưu" để chọn thư mục';
+    }
+  }
+
+  async saveModelWithFolderLogic(modelName, forceChooseFolder = false) {
+    const cleanName = (modelName && modelName.trim()) ? modelName.trim() : this.activeModelName;
+    const existingPath = this.getModelExternalPath(this.activeModelId);
+
+    // First-time save of a new/unsaved model OR explicit "Chọn nơi lưu..." -> open folder/file dialog FIRST, then persist!
+    if (forceChooseFolder || !existingPath) {
+      const ok = await this.saveFullRobotModel(cleanName, false);
+      if (!ok) return false;
+      const slug = this.activeModelId || 'robot_model';
+      return await this.exportCurrentModelBundle(`${slug}.robot.json`, false);
+    }
+
+    const ok = await this.saveFullRobotModel(cleanName, false);
+    if (!ok) return false;
+
+    // Already has a chosen file path on disk -> update it directly
+    try {
+      const saveRes = await fetch(`/api/models/${encodeURIComponent(this.activeModelId)}/export_to_path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: existingPath })
+      });
+      const saveData = await saveRes.json();
+      if (saveRes.ok && saveData.success) {
+        this.setModelExternalPath(this.activeModelId, saveData.path);
+        this.app?.updateHUDStatus(`💾 Đã cập nhật: ${saveData.path}`, 'normal');
+        this.app?.toast?.(`💾 Đã lưu cập nhật vào: ${saveData.path}`, 'success', 3200);
+        return true;
+      }
+    } catch (_) {}
+
+    // Fallback if previous path is no longer writable: prompt user to pick folder again
+    const slug = this.activeModelId || 'robot_model';
+    return await this.exportCurrentModelBundle(`${slug}.robot.json`, false);
+  }
+
   setupListeners() {
     // Single Part STL File Picker (triggered from Part Tree or 3D Part Inspector or File Menu)
     const singleStlInput = document.getElementById('input-single-part-stl');
@@ -146,6 +228,10 @@ class STLManager {
     this.robot.updateDHTable(freshDH);
     this.robot.setTCPOffset(freshTCP);
     this.robot.resetToDefaultMeshes();
+    this.robot.selectPart(-1);
+    this.robot.setDHJointAxesVisible(false);
+    const chkDhAxes = document.getElementById('chk-show-dh-axes');
+    if (chkDhAxes) chkDhAxes.checked = false;
     this.robot.setJointAngles([0, 0, 0, 0, 0, 0]);
     this.savedStlInfo = {};
     this.pendingFiles = [null, null, null, null, null, null, null];
@@ -168,16 +254,20 @@ class STLManager {
     });
     const data = await res.json();
     if (data.success) {
+      // Clear any previous path so pressing Save on this new model always opens Choose Folder dialog!
+      this.setModelExternalPath(data.model_id, null);
       await this.applyLoadedProfileToScene(data);
       await this.refreshModelListDropdown();
       if (this.app) {
-        // Show joint axes immediately & switch to DH table so user can tune lengths/angles before CAD modeling
-        this.robot.setDHJointAxesVisible(true);
+        // Keep all part/joint axes clean; stay on Tab 1 and open the floating DH & TCP window!
+        this.robot.selectPart(-1);
+        this.robot.setDHJointAxesVisible(false);
         const chkDhAxes = document.getElementById('chk-show-dh-axes');
-        if (chkDhAxes) chkDhAxes.checked = true;
-        this.app.switchWorkspace('ws-dh');
-        this.app.updateHUDStatus(`Đã tạo Model mẫu "${data.model_name}" — chỉnh độ dài a/d & góc trong Bảng DH để mô phỏng kích thước trước khi vẽ STL`, 'normal');
-        this.app.toast?.(`Đã tạo "${data.model_name}" — hãy chỉnh kích thước trong Bảng DH`, 'success', 4000);
+        if (chkDhAxes) chkDhAxes.checked = false;
+        this.app.switchWorkspace('ws-assembly');
+        this.app.setDHPanelVisible?.(true);
+        this.app.updateHUDStatus(`Đã tạo Model mẫu "${data.model_name}" — chỉnh độ dài a/d & góc ngay trên cửa sổ Bảng DH nổi`, 'normal');
+        this.app.toast?.(`Đã tạo "${data.model_name}" — đã mở sẵn cửa sổ Bảng DH & TCP`, 'success', 3600);
       }
     }
   }
@@ -191,6 +281,8 @@ class STLManager {
         body: JSON.stringify({
           model_id: asNewModel ? null : this.activeModelId,
           model_name: targetName,
+          robot_type: this.robot.robotType || 'articulated_6dof',
+          app_to_hw_sign: this.robot.appToHwSign || [-1, 1, -1, 1, -1, 1],
           dh_table: this.robot.dhTable,
           link_offsets: this.robot.linkOffsets,
           tcp_offset: this.robot.tcpOffset,
@@ -289,6 +381,16 @@ class STLManager {
     this.pendingFiles = [null, null, null, null, null, null, null];
 
     this.robot.resetToDefaultMeshes();
+    this.robot.selectPart(-1);
+    this.robot.setDHJointAxesVisible(false);
+    const chkDhAxes = document.getElementById('chk-show-dh-axes');
+    if (chkDhAxes) chkDhAxes.checked = false;
+    this.robot.robotType = profile.robot_type || 'articulated_6dof';
+    if (Array.isArray(profile.app_to_hw_sign) && profile.app_to_hw_sign.length >= 6) {
+      this.robot.appToHwSign = profile.app_to_hw_sign.slice(0, 6).map(v => (parseFloat(v) < 0 ? -1 : 1));
+    } else {
+      this.robot.appToHwSign = [-1, 1, -1, 1, -1, 1];
+    }
 
     if (profile.has_custom_sim_home && Array.isArray(profile.sim_home_offsets)) {
       this.robot.hasCustomSimHome = true;
@@ -331,9 +433,9 @@ class STLManager {
     }
 
     if (Array.isArray(profile.workcell_objects)) {
-      this.restoreWorkcellObjects(profile.workcell_objects);
+      await this.restoreWorkcellObjects(profile.workcell_objects);
     } else {
-      this.restoreWorkcellObjects([]);
+      await this.restoreWorkcellObjects([]);
     }
 
     if (window.trajectoryManager) {
@@ -342,6 +444,11 @@ class STLManager {
 
     const nameInput = document.getElementById('assembly-model-name');
     if (nameInput) nameInput.value = this.activeModelName;
+    if (profile.external_path) {
+      this.setModelExternalPath(this.activeModelId, profile.external_path);
+    } else {
+      this.refreshSavePathHint();
+    }
 
     if (this.app) {
       this.app.renderPartTreeList();
@@ -440,21 +547,81 @@ class STLManager {
     }
   }
 
-  async deleteOrResetModel(modelId) {
+  async unlistModelFromDropdown(modelId = null) {
+    const targetId = modelId || this.activeModelId;
+    const removedName = this.activeModelName || targetId;
     try {
-      const res = await fetch(`/api/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/models/${encodeURIComponent(targetId)}/unlist`, { method: 'POST' });
       const profile = await res.json();
-      if (profile.success) {
-        await this.applyLoadedProfileToScene(profile);
-        await this.refreshModelListDropdown();
-        if (this.app) {
-          this.app.deselectPart();
-          this.app.updateHUDStatus('🗑 Đã xóa Model thành công', 'normal');
-        }
+      if (!res.ok || !profile.success) {
+        const msg = profile.error || profile.detail || 'Không thể xóa Model khỏi danh sách';
+        this.app?.toast?.(msg, profile.is_last_default ? 'info' : 'warning', 3200);
+        return false;
       }
+      await this.applyLoadedProfileToScene(profile);
+      await this.refreshModelListDropdown();
+      if (this.app) {
+        this.app.deselectPart();
+        this.app.updateHUDStatus(`📋 Đã xóa "${removedName}" khỏi danh sách (File .json vẫn giữ nguyên)`, 'normal');
+        this.app.toast?.(`📋 Đã xóa "${removedName}" khỏi danh sách — file .json trên ổ đĩa vẫn giữ nguyên!`, 'success', 3800);
+      }
+      return true;
     } catch (err) {
-      alert('Lỗi khi xóa/reset model: ' + err.message);
+      this.app?.toast?.('Lỗi khi xóa khỏi danh sách: ' + err.message, 'error');
+      return false;
     }
+  }
+
+  async deleteModelFilePermanently(modelId = null) {
+    const targetId = modelId || this.activeModelId;
+    const targetName = this.activeModelName || targetId;
+    const extPath = this.getModelExternalPath(targetId);
+
+    let confirmMsg = '';
+    if (targetId === 'lakrobo6_default') {
+      confirmMsg = extPath
+        ? `⚠️ DELETE FILE (XÓA HẲN FILE)?\n\n• Xóa vĩnh viễn file đã lưu:\n  ${extPath}\n• Đưa "LAKRobo6 Mặc Định" về cấu hình gốc ban đầu.\n\nBạn có chắc chắn muốn xóa file này khỏi ổ đĩa?`
+        : `⚠️ "LAKRobo6 Mặc Định" là model gốc hệ thống (chưa có file .robot.json riêng).\n\nBạn có muốn Reset cấu hình & STL của Model Mặc Định về ban đầu không?`;
+    } else {
+      const fileLines = extPath
+        ? `• File .robot.json:\n  ${extPath}\n• Dữ liệu thư viện: robot_models/${targetId}/model.json`
+        : `• File dữ liệu: robot_models/${targetId}/model.json (cùng các STL đã gắn)`;
+      confirmMsg = `⚠️ DELETE FILE — XÓA HẲN FILE VĨNH VIỄN?\n\nModel: "${targetName}"\n${fileLines}\n\nThao tác này sẽ xóa hẳn file trên ổ đĩa và KHÔNG THỂ hoàn tác.\n(Nếu chỉ muốn ẩn khỏi danh sách chọn mà giữ lại file .json, hãy bấm "✕ Xóa").`;
+    }
+
+    if (!confirm(confirmMsg)) return false;
+
+    try {
+      const res = await fetch(`/api/models/${encodeURIComponent(targetId)}/delete_file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ external_path: extPath || null })
+      });
+      const profile = await res.json();
+      if (!res.ok || !profile.success) {
+        throw new Error(profile.error || profile.detail || `HTTP ${res.status}`);
+      }
+      this.setModelExternalPath(targetId, null);
+      await this.applyLoadedProfileToScene(profile);
+      await this.refreshModelListDropdown();
+      if (this.app) {
+        this.app.deselectPart();
+        const delCount = Array.isArray(profile.deleted_files) ? profile.deleted_files.length : 0;
+        const msg = targetId === 'lakrobo6_default' && !extPath
+          ? '🔄 Đã khôi phục Model Mặc Định về ban đầu'
+          : `🗑 Đã xóa vĩnh viễn file của "${targetName}" khỏi ổ đĩa${delCount ? ` (${delCount} file)` : ''}`;
+        this.app.updateHUDStatus(msg, 'normal');
+        this.app.toast?.(msg, 'success', 4000);
+      }
+      return true;
+    } catch (err) {
+      this.app?.toast?.('Lỗi khi xóa hẳn file model: ' + err.message, 'error');
+      return false;
+    }
+  }
+
+  async deleteOrResetModel(modelId) {
+    return await this.unlistModelFromDropdown(modelId);
   }
 
   async getLibraryPaths() {
@@ -507,6 +674,7 @@ class STLManager {
           throw new Error(profile.detail || profile.error || `HTTP ${res.status}`);
         }
         await this.applyLoadedProfileToScene(profile);
+        this.setModelExternalPath(profile.model_id, chosenPath);
         await this.refreshModelListDropdown();
         this.app?.toast?.(`Đã nạp model "${profile.model_name}"`, 'success');
       } catch (err) {
@@ -519,31 +687,42 @@ class STLManager {
 
   async exportCurrentModelBundle(suggestedFilename = null, skipPreSave = false) {
     try {
-      if (!skipPreSave) {
-        await this.saveFullRobotModel(this.activeModelName, false);
-      }
-      const defaultName = suggestedFilename || `${this.activeModelId}.robot.json`;
+      const defaultName = suggestedFilename || `${this.activeModelId || 'robot_model'}.robot.json`;
 
-      // 1. Native Windows Save As dialog starting RIGHT inside user_data/robot_models/
+      // 1. Native Windows Save As dialog (defaults to exports_dir instead of internal robot_models DB folder!)
       if (window.pywebview?.api?.save_file_dialog) {
         const paths = await this.getLibraryPaths();
-        const chosenPath = await window.pywebview.api.save_file_dialog(defaultName, paths?.models_dir || '');
-        if (!chosenPath) {
-          this.app?.toast?.('Đã hủy chọn nơi lưu file', 'info');
+        let lastDir = '';
+        try { lastDir = localStorage.getItem('lakrobo6_last_save_dir') || ''; } catch (_) {}
+        const initDir = lastDir || paths?.exports_dir || paths?.user_data_dir || '';
+        const rawChosen = await window.pywebview.api.save_file_dialog(defaultName, initDir);
+        const chosenPath = Array.isArray(rawChosen) ? rawChosen[0] : rawChosen;
+        if (!chosenPath || typeof chosenPath !== 'string') {
+          this.app?.toast?.('Đã hủy chọn thư mục lưu file', 'info');
           return false;
         }
+        // Save internal state AFTER dialog closes so even if folders were modified in Explorer while dialog was open, model.json is fresh!
+        const nameVal = document.getElementById('assembly-model-name')?.value?.trim() || this.activeModelName;
+        await this.saveFullRobotModel(nameVal, false);
+
         const saveRes = await fetch(`/api/models/${encodeURIComponent(this.activeModelId)}/export_to_path`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: chosenPath })
         });
         const saveData = await saveRes.json();
-        if (!saveData.success) {
-          throw new Error(saveData.error || 'Không thể ghi file vào đường dẫn đã chọn');
+        if (!saveRes.ok || !saveData.success) {
+          const detailMsg = saveData.error || (typeof saveData.detail === 'string' ? saveData.detail : JSON.stringify(saveData.detail || ''));
+          throw new Error(detailMsg || 'Không thể ghi file vào đường dẫn đã chọn');
         }
+        this.setModelExternalPath(this.activeModelId, saveData.path);
         this.app?.updateHUDStatus(`💾 Đã lưu: ${saveData.path}`, 'normal');
-        this.app?.toast?.(`Đã lưu file tại: ${saveData.path}`, 'success', 4000);
+        this.app?.toast?.(`💾 Đã lưu file thành công tại: ${saveData.path}`, 'success', 4200);
         return true;
+      }
+
+      if (!skipPreSave) {
+        await this.saveFullRobotModel(this.activeModelName, false);
       }
 
       // 2. Fetch bundle for Browser Save As / fallback download
@@ -564,7 +743,8 @@ class STLManager {
           const writable = await handle.createWritable();
           await writable.write(jsonText);
           await writable.close();
-          this.app?.toast?.(`Đã lưu file "${handle.name}"`, 'success', 3500);
+          this.setModelExternalPath(this.activeModelId, handle.name);
+          this.app?.toast?.(`💾 Đã lưu file "${handle.name}"`, 'success', 3500);
           return true;
         } catch (pickerErr) {
           if (pickerErr && pickerErr.name === 'AbortError') return false;
@@ -599,6 +779,7 @@ class STLManager {
       });
       const profile = await res.json();
       if (profile.success) {
+        this.setModelExternalPath(profile.model_id, null);
         await this.applyLoadedProfileToScene(profile);
         await this.refreshModelListDropdown();
         alert(`✅ Đã nạp thành công toàn bộ cơ cấu cánh tay "${profile.model_name}"!`);
@@ -632,12 +813,13 @@ class STLManager {
     const d = (rad) => Math.round(THREE.MathUtils.radToDeg(rad) * 100) / 100;
     const r2 = (v) => Math.round(v * 100) / 100;
     return this.workcellObjects
-      .filter(o => o.mesh && (o.stl_b64 || o.kind === 'box' || o.kind === 'cylinder'))
+      .filter(o => o.mesh && (o.stl_b64 || o.stl_file || o.kind === 'box' || o.kind === 'cylinder'))
       .map(o => ({
         name: o.name,
         kind: o.kind || 'stl',
         dims: o.dims || null,
-        stl_b64: o.stl_b64 || null,
+        stl_file: o.stl_file || null,
+        stl_b64: o.stl_file ? null : (o.stl_b64 || null),
         auto_center: !!o.auto_center,
         pos: [r2(o.mesh.position.x), r2(-o.mesh.position.z), r2(o.mesh.position.y)],
         rot_deg: [d(o.mesh.rotation.x), d(-o.mesh.rotation.z), d(o.mesh.rotation.y)],
@@ -781,7 +963,7 @@ class STLManager {
     this.safetyEnvGroup = group;
   }
 
-  restoreWorkcellObjects(items) {
+  async restoreWorkcellObjects(items) {
     this.workcellObjects.forEach(o => {
       if (o.mesh) this.scene.remove(o.mesh);
     });
@@ -789,8 +971,8 @@ class STLManager {
 
     if (Array.isArray(items)) {
       const r = (deg) => THREE.MathUtils.degToRad(deg || 0);
-      items.forEach((item) => {
-        if (!item) return;
+      for (const item of items) {
+        if (!item) continue;
         const kind = item.kind || 'stl';
         const pos = item.pos || [0, 0, 0];
         const rot = item.rot_deg || [0, 0, 0];
@@ -813,8 +995,8 @@ class STLManager {
           mesh.name = `PRIM_${item.name || 'box'}`;
           mesh.userData = { workcellIndex: this.workcellObjects.length };
           this.scene.add(mesh);
-          this.workcellObjects.push({ name: item.name || 'Hop_Can', kind: 'box', dims: item.dims, mesh, stl_b64: null, auto_center: true });
-          return;
+          this.workcellObjects.push({ name: item.name || 'Hop_Can', kind: 'box', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true });
+          continue;
         }
 
         if (kind === 'cylinder' && item.dims) {
@@ -831,13 +1013,29 @@ class STLManager {
           mesh.name = `PRIM_${item.name || 'cyl'}`;
           mesh.userData = { workcellIndex: this.workcellObjects.length };
           this.scene.add(mesh);
-          this.workcellObjects.push({ name: item.name || 'Tru_Can', kind: 'cylinder', dims: item.dims, mesh, stl_b64: null, auto_center: true });
-          return;
+          this.workcellObjects.push({ name: item.name || 'Tru_Can', kind: 'cylinder', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true });
+          continue;
         }
 
-        if (!item.stl_b64) return;
+        let buf = null;
+        if (item.stl_url) {
+          try {
+            const wcRes = await fetch(item.stl_url);
+            if (wcRes.ok) buf = await wcRes.arrayBuffer();
+          } catch (e) {
+            console.warn('Could not fetch external workcell STL:', item.stl_url, e);
+          }
+        }
+        if (!buf && item.stl_b64) {
+          try {
+            buf = this._base64ToArrayBuffer(item.stl_b64);
+          } catch (e) {
+            console.warn('Invalid base64 workcell STL:', item.name, e);
+          }
+        }
+        if (!buf) continue;
+
         try {
-          const buf = this._base64ToArrayBuffer(item.stl_b64);
           const geometry = this.loader.parse(buf);
           geometry.rotateX(-Math.PI / 2);
           geometry.computeVertexNormals();
@@ -863,13 +1061,14 @@ class STLManager {
             name: item.name || `object_${idx + 1}.stl`,
             kind: 'stl',
             mesh: mesh,
-            stl_b64: item.stl_b64,
+            stl_file: item.stl_file || null,
+            stl_b64: item.stl_file ? null : (item.stl_b64 || null),
             auto_center: !!item.auto_center
           });
         } catch (err) {
           console.warn('Failed to restore workcell object:', item.name, err);
         }
-      });
+      }
     }
 
     this.updateWorkcellUI();
@@ -1025,6 +1224,33 @@ class STLManager {
       }
 
       if (obj.kind === 'box') {
+        const hasRot = Math.abs(obj.mesh.rotation.x) > 1e-3 || Math.abs(obj.mesh.rotation.y) > 1e-3 || Math.abs(obj.mesh.rotation.z) > 1e-3;
+        if (hasRot && obj.dims) {
+          // Send exact 3D Oriented Bounding Box (OBB) in Robotics Z-up coordinates!
+          const { w = 70, d = 70, h = 180 } = obj.dims;
+          const hx = (w * (obj.mesh.scale.x || 1)) / 2;
+          const hy = (d * (obj.mesh.scale.z || 1)) / 2;
+          const hz = (h * (obj.mesh.scale.y || 1)) / 2;
+          const q = obj.mesh.quaternion;
+          const axX = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+          const axY = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+          const axZ = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+          const toRobArr = (v) => [Math.round(v.x * 10000) / 10000, Math.round(-v.z * 10000) / 10000, Math.round(v.y * 10000) / 10000];
+          obstacles.push({
+            name: obj.name,
+            type: 'obb',
+            center: [
+              Math.round(obj.mesh.position.x * 10) / 10,
+              Math.round(-obj.mesh.position.z * 10) / 10,
+              Math.round(obj.mesh.position.y * 10) / 10
+            ],
+            half_extents: [Math.round(hx * 10) / 10, Math.round(hy * 10) / 10, Math.round(hz * 10) / 10],
+            axes: [toRobArr(axX), toRobArr(axY), toRobArr(axZ)],
+            min: bMin,
+            max: bMax
+          });
+          return;
+        }
         obstacles.push({
           name: obj.name,
           type: 'box',

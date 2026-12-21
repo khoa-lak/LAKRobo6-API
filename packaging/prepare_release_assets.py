@@ -75,6 +75,9 @@ def prepare_default_user_data(keep_test_data: bool = False):
         stl_src = model_src / "stls"
         if stl_src.exists():
             shutil.copytree(stl_src, model_dst / "stls")
+        wc_src = model_src / "workcell"
+        if keep_test_data and wc_src.exists():
+            shutil.copytree(wc_src, model_dst / "workcell")
 
         meta_src = model_src / "model.json"
         if meta_src.exists():
