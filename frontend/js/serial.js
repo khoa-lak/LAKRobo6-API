@@ -42,6 +42,23 @@ class SerialUI {
     const btnPoll = document.getElementById('btn-poll-sensors');
     if (btnPoll) btnPoll.onclick = () => this.pollSensorsOnce(false);
 
+    const btnReadMcu = document.getElementById('btn-read-stm32-info');
+    if (btnReadMcu) {
+      btnReadMcu.onclick = async () => {
+        if (!this.isConnected) {
+          window.app?.toast?.('⚠️ Hãy kết nối cổng COM tới STM32F103VET6 trước!', 'warning');
+          return;
+        }
+        await this.queryBoardInfo();
+        await fetch('/api/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: '$CFG,SHOW' })
+        }).catch(() => {});
+        window.app?.toast?.('🔍 Đã gửi lệnh đọc thông tin STM32F103VET6 (M115 & $CFG,SHOW)', 'info');
+      };
+    }
+
     this.btnManualSend.onclick = () => this.sendManualCommand();
     this.manualInput.addEventListener('keypress', (e) => {
       if (e.key === 'Enter') this.sendManualCommand();
@@ -92,6 +109,8 @@ class SerialUI {
         this.setEStopButtonState(false);
         this.stopSensorPolling();
         this.updateLimitLEDs([null, null, null, null, null, null]);
+        const badge = document.getElementById('hw-state-badge');
+        if (badge) { badge.textContent = 'CHƯA KẾT NỐI'; badge.style.color = 'var(--text-dim)'; }
         this.btnConnect.innerText = "Kết Nối";
         this.btnConnect.classList.remove('btn-danger');
         this.btnConnect.classList.add('btn-primary');
@@ -120,8 +139,9 @@ class SerialUI {
           this.btnConnect.classList.remove('btn-primary');
           this.btnConnect.classList.add('btn-danger');
           this.logMessage("SYS", `Đã kết nối thành công tới ${port} @ ${baud} bps`);
+          await this.queryBoardInfo();
           const latestCfg = await this.loadMotorSettingsFromBackend();
-          await this.pushSettingsToSTM32(latestCfg, true);
+          await this.pushSettingsToSTM32(latestCfg, true, false);
           this.startSensorPolling();
         } else {
           alert("Không thể kết nối cổng: " + (data.error || "Lỗi không xác định"));
@@ -231,17 +251,78 @@ class SerialUI {
     }
   }
 
+  async queryBoardInfo() {
+    if (!this.isConnected) return;
+    try {
+      await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'M115' })
+      });
+    } catch (_) {}
+  }
+
   logMessage(direction, msg) {
     if (direction === 'RX' && typeof msg === 'string') {
       if (msg.includes('INFO:HOMING_START') || msg.includes('OK:MOTORS_ON') || msg.includes('EN=1')) {
         this.setEnableButtonState(true);
-      } else if (msg.includes('OK:MOTORS_OFF') || msg.includes('ERR:ESTOP_TRIGGERED') || msg.includes('EN=0')) {
+      } else if (msg.includes('OK:MOTORS_OFF') || msg.includes('ERR:ESTOP_') || msg.includes('EN=0')) {
         this.setEnableButtonState(false);
       }
-      if (msg.includes('ERR:ESTOP_TRIGGERED') || msg.includes('ERR:ESTOP_ACTIVE_SEND_M999')) {
+
+      // Match all STM32F103VET6 E-STOP & Safety Fault responses (ERR:ESTOP_SW, ERR:ESTOP_HW, ERR:HARD_LIMIT_J*, ERR:HOME_TIMEOUT_J*, STATE=ESTOP/FAULT)
+      if (
+        msg.includes('ERR:ESTOP_') ||
+        msg.includes('ERR:FAULT_ACTIVE') ||
+        msg.includes('ERR:HARD_LIMIT') ||
+        msg.includes('ERR:HOME_TIMEOUT') ||
+        msg.includes('ERR:COMM_TIMEOUT') ||
+        msg.includes('STATE=ESTOP') ||
+        msg.includes('STATE=FAULT')
+      ) {
         this.setEStopButtonState(true);
-      } else if (msg.includes('OK:ESTOP_CLEARED')) {
+      } else if (msg.includes('OK:ESTOP_CLEARED') || msg.includes('STATE=IDLE')) {
         this.setEStopButtonState(false);
+      }
+
+      // Parse M115 MCU Identity banner (e.g. BOARD:STM32F103VET6 CPU_HZ:72000000 STEP_TIMER_HZ:25000 HSE_OK:1)
+      if (msg.includes('FIRMWARE_NAME:') || msg.includes('BOARD:')) {
+        const getTag = (k) => {
+          const m = msg.match(new RegExp(`${k}:([^\\s]+)`));
+          return m ? m[1] : null;
+        };
+        const board = getTag('BOARD') || 'STM32F103VET6';
+        const ver = getTag('VERSION') || '2.0';
+        const cpuHz = parseInt(getTag('CPU_HZ') || '72000000', 10);
+        const timerHz = parseInt(getTag('STEP_TIMER_HZ') || '25000', 10);
+        const hseOk = getTag('HSE_OK') !== '0';
+        this.detectedStepTimerHz = timerHz;
+        const banner = document.getElementById('stm32-mcu-banner');
+        if (banner) {
+          banner.innerHTML =
+            `✅ Đã nhận diện: <b style="color:#4ade80;">${board}</b> (FW v${ver}) · ` +
+            `<b>${Math.round(cpuHz / 1e6)} MHz</b> · Timer <b>${(timerHz / 1000).toFixed(0)} kHz</b> ` +
+            `(Max ${(timerHz - 1000).toLocaleString()} step/s) · Clock: <b style="color:${hseOk ? '#4ade80' : '#fbbf24'};">${hseOk ? 'HSE 8MHz OK' : 'HSI Fallback!'}</b>`;
+        }
+      }
+
+      // Parse STATE=... and HOMED=0x... from M114 status line
+      if (msg.includes('STATE=')) {
+        const stM = msg.match(/STATE=([A-Z_]+)/);
+        const hmM = msg.match(/HOMED=0x([0-9A-Fa-f]+)/);
+        const errM = msg.match(/ERR=([A-Z0-9_]+)/);
+        const badge = document.getElementById('hw-state-badge');
+        if (badge && stM) {
+          const st = stM[1];
+          const mask = hmM ? parseInt(hmM[1], 16) : 0;
+          const homedTxt = mask === 0x3F ? 'Homed ✓' : (mask > 0 ? `Homed 0x${mask.toString(16).toUpperCase()}` : 'Chưa Home');
+          badge.textContent = errM ? `${st} (${errM[1]})` : `${st} · ${homedTxt}`;
+          badge.style.color = (st === 'ESTOP' || st === 'FAULT')
+            ? '#ef4444'
+            : (st === 'MOVING' || st === 'HOMING')
+              ? '#fbbf24'
+              : '#4ade80';
+        }
       }
     }
 
@@ -453,7 +534,7 @@ class SerialUI {
           <td style="padding: 3px 2px; font-weight: 600;">J${i + 1}</td>
           <td style="padding: 2px;"><input type="number" id="cfg-ppr-${i}" class="num-input" style="width: 52px; text-align: left;" min="200" max="51200" step="200" value="${cfg.ppr[i]}"></td>
           <td style="padding: 2px;"><input type="number" id="cfg-gear-${i}" class="num-input" style="width: 44px; text-align: left;" min="0.1" max="200" step="0.1" value="${cfg.gear[i]}"></td>
-          <td style="padding: 2px;"><input type="number" id="cfg-spd-${i}" class="num-input" style="width: 52px; text-align: left;" min="50" max="20000" step="100" value="${(cfg.axis_speed && cfg.axis_speed[i]) || 2000}" title="Tốc độ riêng của trục J${i + 1} (step/s)"></td>
+          <td style="padding: 2px;"><input type="number" id="cfg-spd-${i}" class="num-input" style="width: 52px; text-align: left;" min="50" max="24000" step="100" value="${(cfg.axis_speed && cfg.axis_speed[i]) || 2000}" title="Tốc độ riêng của trục J${i + 1} (step/s, tối đa 24000 trên STM32F103VET6 TIM2 25kHz)"></td>
           <td style="padding: 2px;"><input type="number" id="cfg-sim-off-${i}" class="num-input" style="width: 50px; text-align: left;" min="-360" max="360" step="1" value="${(cfg.sim_home_offset && cfg.sim_home_offset[i]) || 0}" title="Góc bù hiển thị 3D tại gốc Home 0° cho J${i + 1}"></td>
           <td style="padding: 2px; text-align: center;"><input type="checkbox" id="cfg-inv-${i}" ${cfg.invert[i] ? 'checked' : ''}></td>
           <td style="padding: 2px; text-align: center;"><input type="checkbox" id="cfg-inv-lim-${i}" ${cfg.invert_limit && cfg.invert_limit[i] ? 'checked' : ''}></td>
@@ -537,10 +618,11 @@ class SerialUI {
     const readFromUI = () => {
       const normalizedOrder = normalizeHomeOrder(elHomeOrder?.value);
       if (elHomeOrder) elHomeOrder.value = normalizedOrder;
+      const maxStepCeiling = Math.max(4000, (this.detectedStepTimerHz || 25000) - 1000);
       const next = {
-        speed: Math.max(5, Math.min(200, parseFloat(elSpeed?.value ?? 100) || 100)),
-        max_steps_sec: Math.max(200, parseFloat(elMax?.value ?? 4000) || 4000),
-        accel: Math.max(100, parseFloat(elAccel?.value ?? 2500) || 2500),
+        speed: Math.max(5, Math.min(300, parseFloat(elSpeed?.value ?? 100) || 100)),
+        max_steps_sec: Math.max(200, Math.min(maxStepCeiling, parseFloat(elMax?.value ?? 4000) || 4000)),
+        accel: Math.max(100, Math.min(50000, parseFloat(elAccel?.value ?? 2500) || 2500)),
         home_speed_pct: Math.max(5, Math.min(100, parseFloat(elHomePct?.value ?? 30) || 30)),
         home_backoff_deg: Math.max(0, Math.min(45, parseFloat(elBackoffDeg?.value ?? 2.0) || 0)),
         home_backoff_ms: Math.max(500, Math.min(20000, parseInt(elBackoffMs?.value ?? '4000', 10) || 4000)),
@@ -550,7 +632,7 @@ class SerialUI {
         invert_limit_led: elInvLed ? !!elInvLed.checked : false,
         ppr: [0, 1, 2, 3, 4, 5].map(i => Math.max(200, parseFloat(document.getElementById(`cfg-ppr-${i}`)?.value ?? 3200) || 3200)),
         gear: [0, 1, 2, 3, 4, 5].map(i => Math.max(0.1, parseFloat(document.getElementById(`cfg-gear-${i}`)?.value ?? 1) || 1)),
-        axis_speed: [0, 1, 2, 3, 4, 5].map(i => Math.max(50, parseFloat(document.getElementById(`cfg-spd-${i}`)?.value ?? 2000) || 2000)),
+        axis_speed: [0, 1, 2, 3, 4, 5].map(i => Math.max(50, Math.min(maxStepCeiling, parseFloat(document.getElementById(`cfg-spd-${i}`)?.value ?? 2000) || 2000))),
         sim_home_offset: [0, 1, 2, 3, 4, 5].map(i => Math.max(-360, Math.min(360, parseFloat(document.getElementById(`cfg-sim-off-${i}`)?.value ?? 0) || 0))),
         invert: [0, 1, 2, 3, 4, 5].map(i => !!document.getElementById(`cfg-inv-${i}`)?.checked),
         invert_limit: [0, 1, 2, 3, 4, 5].map(i => !!document.getElementById(`cfg-inv-lim-${i}`)?.checked)
@@ -615,31 +697,38 @@ class SerialUI {
 
     const btnPush = document.getElementById('btn-push-stm32-settings');
     if (btnPush) {
-      btnPush.onclick = () => this.pushSettingsToSTM32(readFromUI(), false);
+      btnPush.onclick = () => this.pushSettingsToSTM32(readFromUI(), false, true);
     }
   }
 
-  async pushSettingsToSTM32(cfg, silent = false) {
+  async pushSettingsToSTM32(cfg, silent = false, saveToFlash = false) {
     if (!this.isConnected) {
       if (!silent) {
-        alert('⚠️ Chưa kết nối USB STM32! Hãy kết nối cổng COM trước khi nạp tham số.');
+        window.app?.toast?.('⚠️ Chưa kết nối USB STM32F103VET6! Hãy kết nối cổng COM trước khi nạp tham số.', 'warning');
       }
       return;
     }
+    const maxStepCeiling = Math.max(4000, (this.detectedStepTimerHz || 25000) - 1000);
     const stepsPerDeg = cfg.ppr.map((ppr, i) => ((ppr * cfg.gear[i]) / 360.0).toFixed(4));
-    const axisSpeeds = (Array.isArray(cfg.axis_speed) ? cfg.axis_speed : [2000, 2000, 2000, 2000, 2000, 2000]).map(v => Math.round(v));
+    const axisSpeeds = (Array.isArray(cfg.axis_speed) ? cfg.axis_speed : [2000, 2000, 2000, 2000, 2000, 2000])
+      .map(v => Math.min(maxStepCeiling, Math.max(50, Math.round(v))));
     const dirs = cfg.invert.map(v => (v ? 1 : 0));
     const limInvs = (Array.isArray(cfg.invert_limit) ? cfg.invert_limit : [false, false, false, false, false, false]).map(v => (v ? 1 : 0));
+    const maxStepsClamped = Math.min(maxStepCeiling, Math.max(200, Math.round(cfg.max_steps_sec || 4000)));
     const cmds = [
       `$CFG,STEPS,${stepsPerDeg.join(',')}`,
       `$CFG,SPEED,${axisSpeeds.join(',')}`,
       `$CFG,DIR,${dirs.join(',')}`,
       `$CFG,LIMINV,${limInvs.join(',')}`,
       `$CFG,LEVEL,${cfg.en_active_level},${cfg.limit_active_level}`,
-      `$CFG,ACCEL,${cfg.accel},${cfg.max_steps_sec}`,
+      `$CFG,ACCEL,${cfg.accel},${maxStepsClamped}`,
       `$CFG,HOME,${cfg.home_backoff_deg ?? 2.0},${cfg.home_backoff_ms ?? 4000},${cfg.home_speed_pct ?? 30}`,
       `$CFG,HORDER,${cfg.home_order || '3,2,6,5,4,1'}`
     ];
+    if (saveToFlash) {
+      // Writes CRC32-protected RobotConfig into STM32F103VET6 Flash page 0x0807F800
+      cmds.push('$CFG,SAVE');
+    }
     try {
       for (const cmd of cmds) {
         this.logMessage('TX', cmd);
@@ -650,11 +739,12 @@ class SerialUI {
         });
       }
       if (!silent) {
-        alert('✅ Đã gửi cấu hình tốc độ, xung/vòng, chiều quay và mức cảm biến xuống STM32!');
+        const flashNote = saveToFlash ? ' & ghi vĩnh viễn vào Flash STM32F103VET6 ($CFG,SAVE)' : '';
+        window.app?.toast?.(`✅ Đã nạp cấu hình${flashNote}!`, 'success', 3800);
       }
     } catch (e) {
       if (!silent) {
-        alert('Lỗi gửi cấu hình xuống STM32: ' + e.message);
+        window.app?.toast?.('Lỗi gửi cấu hình xuống STM32F103VET6: ' + e.message, 'error');
       }
     }
   }

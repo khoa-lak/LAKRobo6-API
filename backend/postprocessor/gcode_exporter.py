@@ -1,7 +1,10 @@
 """
-Post-Processor and G-code / STM32 Stream Exporter for LAKRobo6 Robot System.
-Supports MoveJ, MoveL, MoveC (with dense joint-space discretization option so STM32 stepper firmware
-executes true straight lines and circular arcs matching the 3D model's DH & TCP).
+Post-Processor and G-code / STM32F103VET6 Stream Exporter for LAKRobo6 Robot System.
+Matches LAKRobo6_STM32F103VET6_Firmware (72 MHz Cortex-M3, Protocol v2):
+- Native commands: G21, G90, G91, M17, M18, M112, M999, M114, M115, M400, G28, G4 P<ms>,
+  G0 J1=.. J2=.. J3=.. J4=.. J5=.. J6=.. F<pct>, $MJ,j1..j6,speed, $DWELL,<ms>, $CFG,...
+- Since STM32F103VET6 has no hardware FPU or on-chip Cartesian IK (G1/G2), MoveL and MoveC are
+  discretized on the PC using the active DH table & TCP offset into joint-space G0 / $MJ steps.
 """
 import math
 import time
@@ -27,58 +30,103 @@ def export_to_gcode(
 ) -> str:
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     coord_note = "HARDWARE SIGNS APPLIED" if apply_hw_sign else "APP/SIM JOINT COORDINATES"
-    safe_default_speed = max(1.0, float(speed))
+    safe_default_speed = max(5.0, float(speed))
+    dh_table = dh_lakrobo6.get_dh_table_deg()
+    sim_off = dh_lakrobo6.get_sim_home_offsets()
+
     lines = [
         "; ==========================================",
         f"; Program: {program_name}.gcode",
         "; Generated for LAKRobo6 6-DOF Robot",
         f"; Date: {timestamp}",
-        "; Target: STM32F407VET6 (USB / SD Card)",
+        "; Target: STM32F103VET6 (72 MHz, Protocol v2, USB CDC / UART)",
         f"; Sign Convention: {coord_note}",
         "; ==========================================",
-        "G21          ; Set units to millimeters",
+        "G21          ; Units: millimeters / degrees",
         "G90          ; Absolute positioning mode",
-        f"F{safe_default_speed:.0f}       ; Default feedrate (% speed)",
-        "M17          ; Enable all stepper motors",
+        "M17          ; Enable all 6 stepper motors",
         ""
     ]
+
+    prev_joints: list[float] | None = None
+    prev_cart: dict | None = None
+    prev_ori: dict | None = None
 
     for idx, wp in enumerate(waypoints):
         cmd_type = str(wp.get("type", "MoveJ")).upper()
         comment = wp.get("comment") or wp.get("note") or ""
         comment_suffix = f" ({comment})" if comment else ""
-        f_rate = max(1.0, float(wp.get("speed", safe_default_speed) or safe_default_speed))
+        f_rate = max(5.0, float(wp.get("speed", safe_default_speed) or safe_default_speed))
 
         if cmd_type == "MOVEJ":
-            q = _map_joints(wp.get("joints", []), apply_hw_sign, hw_signs)
+            raw_q = wp.get("joints", [0, 0, 0, 0, 0, 0])[:6]
+            q = _map_joints(raw_q, apply_hw_sign, hw_signs)
             lines.append(f"; Step {idx+1}: MoveJ{comment_suffix}")
             lines.append(f"G0 J1={q[0]:.2f} J2={q[1]:.2f} J3={q[2]:.2f} J4={q[3]:.2f} J5={q[4]:.2f} J6={q[5]:.2f} F{f_rate:.0f}")
+            prev_joints = list(raw_q)
+            fk = forward_kinematics(prev_joints, dh_table=dh_table, sim_home_offsets=sim_off)
+            prev_cart = wp.get("cartesian") or fk["position"]
+            prev_ori = wp.get("orientation") or fk["orientation"]
 
-        elif cmd_type == "MOVEL":
-            p = wp.get("cartesian", {"x": 0, "y": 0, "z": 0})
-            o = wp.get("orientation", {"roll": 0, "pitch": 0, "yaw": 0})
-            lines.append(f"; Step {idx+1}: MoveL{comment_suffix}")
-            lines.append(f"G1 X{p.get('x',0):.2f} Y{p.get('y',0):.2f} Z{p.get('z',0):.2f} A{o.get('roll',0):.2f} B{o.get('pitch',0):.2f} C{o.get('yaw',0):.2f} F{f_rate:.0f}")
+        elif cmd_type in ("MOVEL", "MOVEC"):
+            raw_q = wp.get("joints", [0, 0, 0, 0, 0, 0])[:6]
+            fk_end = forward_kinematics(raw_q, dh_table=dh_table, sim_home_offsets=sim_off)
+            p = wp.get("cartesian") or fk_end["position"]
+            o = wp.get("orientation") or fk_end["orientation"]
 
-        elif cmd_type == "MOVEC":
-            p = wp.get("cartesian", {"x": 0, "y": 0, "z": 0})
-            via = wp.get("via", {"x": 0, "y": 0, "z": 0})
-            o = wp.get("orientation", {"roll": 0, "pitch": 0, "yaw": 0})
-            lines.append(f"; Step {idx+1}: MoveC 3-Point Arc{comment_suffix}")
-            lines.append(
-                f"G2 X{p.get('x',0):.2f} Y{p.get('y',0):.2f} Z{p.get('z',0):.2f} "
-                f"I{via.get('x',0):.2f} J{via.get('y',0):.2f} K{via.get('z',0):.2f} "
-                f"A{o.get('roll',0):.2f} B{o.get('pitch',0):.2f} C{o.get('yaw',0):.2f} F{f_rate:.0f}"
-            )
+            if cmd_type == "MOVEL":
+                lines.append(
+                    f"; Step {idx+1}: MoveL -> X{p.get('x',0):.2f} Y{p.get('y',0):.2f} Z{p.get('z',0):.2f} "
+                    f"R{o.get('roll',0):.1f} P{o.get('pitch',0):.1f} Yw{o.get('yaw',0):.1f}{comment_suffix}"
+                )
+            else:
+                via = wp.get("via", {"x": 0, "y": 0, "z": 0})
+                lines.append(
+                    f"; Step {idx+1}: MoveC Arc (Via X{via.get('x',0):.1f} Y{via.get('y',0):.1f} Z{via.get('z',0):.1f}) "
+                    f"-> X{p.get('x',0):.2f} Y{p.get('y',0):.2f} Z{p.get('z',0):.2f}{comment_suffix}"
+                )
+
+            if prev_joints is not None and prev_cart is not None and prev_ori is not None:
+                dist = math.hypot(
+                    float(p.get("x", 0)) - float(prev_cart.get("x", 0)),
+                    float(p.get("y", 0)) - float(prev_cart.get("y", 0)),
+                    float(p.get("z", 0)) - float(prev_cart.get("z", 0)),
+                )
+                n_steps = max(4, min(28, int(math.ceil(dist / 15.0))))
+                if cmd_type == "MOVEL":
+                    pts = plan_move_l(
+                        prev_cart, prev_ori, p, o, prev_joints,
+                        steps=n_steps, dh_table=dh_table, sim_home_offsets=sim_off, use_quintic=False,
+                    )
+                else:
+                    via_pt = wp.get("via") or {
+                        "x": 0.5 * (float(prev_cart.get("x", 0)) + float(p.get("x", 0))),
+                        "y": 0.5 * (float(prev_cart.get("y", 0)) + float(p.get("y", 0))),
+                        "z": 0.5 * (float(prev_cart.get("z", 0)) + float(p.get("z", 0))) + 40.0,
+                    }
+                    pts = plan_move_c(
+                        prev_cart, prev_ori, via_pt, wp.get("via_orientation"), p, o, prev_joints,
+                        steps=max(8, n_steps), dh_table=dh_table, sim_home_offsets=sim_off, use_quintic=False,
+                    )
+                for pt in pts[1:]:
+                    sq = _map_joints(pt["joint_angles"], apply_hw_sign, hw_signs)
+                    lines.append(
+                        f"G0 J1={sq[0]:.2f} J2={sq[1]:.2f} J3={sq[2]:.2f} J4={sq[3]:.2f} J5={sq[4]:.2f} J6={sq[5]:.2f} F{f_rate:.0f}"
+                    )
+                prev_joints = list(pts[-1]["joint_angles"]) if pts else list(raw_q)
+            else:
+                q = _map_joints(raw_q, apply_hw_sign, hw_signs)
+                lines.append(f"G0 J1={q[0]:.2f} J2={q[1]:.2f} J3={q[2]:.2f} J4={q[3]:.2f} J5={q[4]:.2f} J6={q[5]:.2f} F{f_rate:.0f}")
+                prev_joints = list(raw_q)
+
+            prev_cart = p
+            prev_ori = o
 
         elif cmd_type in ("GRIPPER", "SETIO"):
             state = str(wp.get("state", "OPEN")).upper()
             pin = int(wp.get("pin", 1) or 1)
+            # Commented if STM32F103VET6 FW v2.0 has no gripper pin assigned, so file runs without ERR:UNKNOWN_CMD
             lines.append(f"; Step {idx+1}: Gripper / IO {state} (Pin {pin}){comment_suffix}")
-            if state == "CLOSE":
-                lines.append(f"M3 S1000 P{pin} ; Gripper Clamped (IO Pin {pin}=1)")
-            else:
-                lines.append(f"M5 P{pin} ; Gripper Released (IO Pin {pin}=0)")
 
         elif cmd_type == "WAIT":
             delay_ms = max(0, int(wp.get("delay_ms", 500) or 0))
@@ -185,7 +233,7 @@ def export_to_stm32_stream(
 
         elif cmd_type == "WAIT":
             ms = max(0, int(wp.get("delay_ms", 500) or 0))
-            commands.append(f"$DWELL,{ms}")
+            commands.append(f"G4 P{ms}")
             wp_indices.append(idx)
 
     return commands, wp_indices

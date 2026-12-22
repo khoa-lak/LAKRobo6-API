@@ -231,7 +231,9 @@
               </div>
               <div class="slider-group" id="fk-sliders-container"></div>
               <div class="hw-pos-bar" style="margin-top:8px;flex-wrap:wrap;gap:4px;">
-                <span>Phản hồi mạch (quy đổi App):</span>
+                <span>STM32F103:</span>
+                <span id="hw-state-badge" style="font-weight:700;color:var(--text-dim);">CHƯA KẾT NỐI</span>
+                <span style="color:var(--border-strong);">|</span>
                 <span id="hw-joints-readout" style="color:#38bdf8;">--</span>
               </div>
             </div>
@@ -345,11 +347,17 @@
           </div>
 
           <div class="section-card">
-            <div class="section-title"><span>Động Cơ & Cảm Biến STM32</span></div>
+            <div class="section-title">
+              <span>Động Cơ &amp; Cảm Biến (STM32F103VET6)</span>
+              <button type="button" id="btn-read-stm32-info" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;" title="Đọc thông tin MCU & cấu hình Flash (M115 + $CFG,SHOW)">🔍 Đọc mạch</button>
+            </div>
+            <div id="stm32-mcu-banner" style="padding:6px 8px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.24);font-size:10.5px;font-family:var(--font-mono);color:var(--text-muted);line-height:1.45;">
+              MCU mặc định: <b style="color:#38bdf8;">STM32F103VET6</b> · 72 MHz · 512KB Flash · TIM2 25 kHz (Max 24,000 step/s)
+            </div>
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
-              <div><label style="font-size:10px;color:var(--text-dim);">Tốc độ F (%)</label><input type="number" id="cfg-motor-speed" class="num-input" style="width:100%;" min="5" max="200" step="5" value="100"></div>
-              <div><label style="font-size:10px;color:var(--text-dim);">Max step/s</label><input type="number" id="cfg-motor-max-steps" class="num-input" style="width:100%;" min="200" max="20000" step="200" value="4000"></div>
-              <div><label style="font-size:10px;color:var(--text-dim);">Gia tốc</label><input type="number" id="cfg-motor-accel" class="num-input" style="width:100%;" min="100" max="15000" step="100" value="2500"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Tốc độ F (%)</label><input type="number" id="cfg-motor-speed" class="num-input" style="width:100%;" min="5" max="300" step="5" value="100"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Max step/s (≤24k)</label><input type="number" id="cfg-motor-max-steps" class="num-input" style="width:100%;" min="200" max="24000" step="200" value="4000"></div>
+              <div><label style="font-size:10px;color:var(--text-dim);">Gia tốc</label><input type="number" id="cfg-motor-accel" class="num-input" style="width:100%;" min="100" max="24000" step="100" value="2500"></div>
               <div><label style="font-size:10px;color:var(--text-dim);">Home (% F)</label><input type="number" id="cfg-home-speed-pct" class="num-input" style="width:100%;" min="5" max="100" step="5" value="30"></div>
               <div><label style="font-size:10px;color:var(--text-dim);">Back-off (°)</label><input type="number" id="cfg-home-backoff-deg" class="num-input" style="width:100%;" min="0" max="45" step="0.5" value="2.0"></div>
               <div><label style="font-size:10px;color:var(--text-dim);">Timeout (ms)</label><input type="number" id="cfg-home-backoff-ms" class="num-input" style="width:100%;" min="500" max="20000" step="500" value="4000"></div>
@@ -394,8 +402,8 @@
               </table>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-              <button id="btn-save-robot-settings" class="btn btn-primary" style="justify-content:center;">💾 Lưu tham số</button>
-              <button id="btn-push-stm32-settings" class="btn btn-success" style="justify-content:center;">⚡ Nạp STM32</button>
+              <button id="btn-save-robot-settings" class="btn btn-primary" style="justify-content:center;" title="Lưu trên App và cập nhật RAM mạch nếu đang kết nối">💾 Lưu tham số</button>
+              <button id="btn-push-stm32-settings" class="btn btn-success" style="justify-content:center;" title="Gửi $CFG xuống mạch và ghi vào Flash 0x0807F800 ($CFG,SAVE) để giữ sau khi tắt nguồn">⚡ Nạp &amp; Ghi Flash</button>
             </div>
           </div>
         </div>

@@ -1,6 +1,7 @@
 """
-USB Serial Communication Manager for STM32F407VET6 Robot Controller.
-Thread-safe with immediate E-Stop abort, strict ACK/ERR handling, and disconnect notifications.
+USB Serial Communication Manager for LAKRobo6 STM32F103VET6 Robot Controller
+(72 MHz Cortex-M3, 512 KB Flash, TIM2 25 kHz Step ISR, Protocol v2).
+Thread-safe with immediate E-Stop abort, M400 motion-completion sync, and disconnect notifications.
 """
 import re
 import time
@@ -10,6 +11,18 @@ import serial.tools.list_ports
 
 ACK_PATTERN = re.compile(r"^(ok|done)\b", re.IGNORECASE)
 ERR_PATTERN = re.compile(r"^(err|error|alarm)\b", re.IGNORECASE)
+ESTOP_OR_FAULT_TOKENS = (
+    "ESTOP_TRIGGERED",
+    "ESTOP_ACTIVE",
+    "ERR:ESTOP_SW",
+    "ERR:ESTOP_HW",
+    "ERR:FAULT_ACTIVE",
+    "ERR:HARD_LIMIT",
+    "ERR:HOME_TIMEOUT",
+    "ERR:COMM_TIMEOUT",
+    "STATE=ESTOP",
+    "STATE=FAULT",
+)
 
 
 class SerialManager:
@@ -54,7 +67,10 @@ class SerialManager:
         for p in ports:
             desc_u = (p.description or "").upper()
             hwid_u = (p.hwid or "").upper()
-            is_stm = ("STM" in desc_u or "VIRTUAL" in desc_u or "CDC" in desc_u or "0483" in hwid_u)
+            # Match STM32F103VET6 native USB CDC (0483:5740) as well as common onboard UART bridges (CH340 1A86, CP210x 10C4, FTDI 0403)
+            is_stm = any(tok in desc_u or tok in hwid_u for tok in (
+                "STM", "0483", "5740", "CH340", "1A86", "CP210", "10C4", "VIRTUAL", "CDC"
+            ))
             result.append({
                 "port": p.device,
                 "description": p.description,
@@ -138,7 +154,7 @@ class SerialManager:
             if cb in self.rx_callbacks:
                 self.rx_callbacks.remove(cb)
 
-    def send_line(self, line: str) -> bool:
+    def send_line(self, line: str, quiet: bool = False) -> bool:
         if not self.is_connected or not self.ser:
             return False
         cmd_clean = line.strip()
@@ -154,7 +170,8 @@ class SerialManager:
                     return False
                 self.ser.write(payload)
                 self.ser.flush()
-            self.log("TX", cmd_clean)
+            if not quiet:
+                self.log("TX", cmd_clean)
             return True
         except Exception as e:
             self.log("ERR", f"Send error: {str(e)}")
@@ -174,7 +191,8 @@ class SerialManager:
             try:
                 with self.write_lock:
                     if self.ser and self.ser.is_open:
-                        self.ser.write(b"\x18\nM112\n")
+                        # STM32F103VET6 protocol_parser parses newline-delimited commands (no 0x18 control byte)
+                        self.ser.write(b"\nM112\n")
                         self.ser.flush()
                 self.log("TX", "[EMERGENCY STOP TRIGGERED: M112]")
             except Exception as e:
@@ -191,22 +209,26 @@ class SerialManager:
                 if ser.in_waiting:
                     line = ser.readline().decode("utf-8", errors="replace").strip()
                     if line:
-                        self.log("RX", line)
-                        if "ESTOP_TRIGGERED" in line or "ESTOP_ACTIVE" in line:
+                        is_m400_poll = (line in ("BUSY", "OK") and self.is_streaming)
+                        if not is_m400_poll:
+                            self.log("RX", line)
+                        if any(tok in line for tok in ESTOP_OR_FAULT_TOKENS):
                             self.estop_active = True
                             self.is_streaming = False
                             self._abort_stream_event.set()
-                        elif "ESTOP_CLEARED" in line:
+                        elif "ESTOP_CLEARED" in line or "STATE=IDLE" in line:
                             self.estop_active = False
                         with self.callbacks_lock:
                             cbs = list(self.rx_callbacks)
                         for cb in cbs:
                             try:
+                                if is_m400_poll and cb is not None and getattr(cb, "__name__", "") == "on_serial_rx":
+                                    continue
                                 cb(line)
                             except Exception:
                                 pass
                 else:
-                    time.sleep(0.01)
+                    time.sleep(0.005)
             except Exception as e:
                 self.log("ERR", f"RX loop error: {str(e)}")
                 unexpected_disconnect = not self._stop_event.is_set()
@@ -273,6 +295,20 @@ class SerialManager:
                                 pass
                         continue
 
+                    cmd_upper = cmd_str.upper()
+                    is_homing_cmd = cmd_upper == "G28" or cmd_upper.startswith("G28 ")
+                    is_motion_cmd = (
+                        cmd_upper.startswith("$MJ,")
+                        or cmd_upper.startswith("G0 ")
+                        or cmd_upper.startswith("G4 ")
+                        or cmd_upper == "G4"
+                    )
+                    is_optional_io_cmd = (
+                        cmd_upper.startswith("$IO,")
+                        or cmd_upper.startswith("M3")
+                        or cmd_upper.startswith("M5")
+                    )
+
                     ack_event = threading.Event()
                     err_holder = {"msg": None}
 
@@ -281,6 +317,10 @@ class SerialManager:
                         if ERR_PATTERN.match(text):
                             err_holder["msg"] = text
                             ack_event.set()
+                        elif is_homing_cmd:
+                            # STM32F103VET6 emits OK:HOME_J1..J6 per axis and OK:HOMED when all 6 finish
+                            if text.upper().startswith("OK:HOMED"):
+                                ack_event.set()
                         elif ACK_PATTERN.match(text):
                             ack_event.set()
 
@@ -293,14 +333,15 @@ class SerialManager:
                             self.log("ERR", f"Failed to send command: {cmd_str}")
                             break
 
-                        deadline = time.monotonic() + ack_timeout_sec
+                        cmd_tmo = max(ack_timeout_sec, 120.0) if is_homing_cmd else ack_timeout_sec
+                        deadline = time.monotonic() + cmd_tmo
                         got_ack = False
                         while time.monotonic() < deadline:
                             if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
                                 aborted = True
                                 abort_reason = "Đã hủy trong khi chờ mạch phản hồi."
                                 break
-                            if ack_event.wait(timeout=0.1):
+                            if ack_event.wait(timeout=0.05):
                                 got_ack = True
                                 break
 
@@ -309,18 +350,68 @@ class SerialManager:
                             break
 
                         if err_holder["msg"]:
-                            aborted = True
-                            abort_reason = f"Lỗi từ mạch trên lệnh '{cmd_str}': {err_holder['msg']}"
-                            self.log("ERR", f"Controller error on '{cmd_str}': {err_holder['msg']} — aborting stream.")
-                            break
+                            # STM32F103VET6 FW v2.0 does not bind Gripper IO pins by default; don't crash program on optional IO
+                            if is_optional_io_cmd and "UNKNOWN_CMD" in err_holder["msg"].upper():
+                                self.log("WRN", f"Firmware STM32F103VET6 chưa khai báo chân IO ({cmd_str}) — tiếp tục bước tiếp theo.")
+                                err_holder["msg"] = None
+                            else:
+                                aborted = True
+                                abort_reason = f"Lỗi từ mạch STM32F103VET6 trên lệnh '{cmd_str}': {err_holder['msg']}"
+                                self.log("ERR", f"Controller error on '{cmd_str}': {err_holder['msg']} — aborting stream.")
+                                break
 
                         if not got_ack:
                             aborted = True
-                            abort_reason = f"Quá thời gian chờ ACK ({ack_timeout_sec:.0f}s) cho lệnh: {cmd_str}"
+                            abort_reason = f"Quá thời gian chờ ACK ({cmd_tmo:.0f}s) cho lệnh: {cmd_str}"
                             self.log("ERR", f"Timeout waiting for ACK on command: {cmd_str} — aborting stream for safety.")
                             break
                     finally:
                         self._remove_rx_callback(on_rx)
+
+                    # CRITICAL FOR STM32F103VET6 (Protocol v2):
+                    # $MJ and G0 reply "OK" immediately when motion STARTS (non-blocking).
+                    # Poll M400 quietly until firmware replies "OK" (not "BUSY") so moves never overwrite each other!
+                    if is_motion_cmd and not aborted:
+                        m400_deadline = time.monotonic() + max(ack_timeout_sec, 60.0)
+                        while time.monotonic() < m400_deadline:
+                            if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
+                                aborted = True
+                                abort_reason = "Đã dừng trong khi cánh tay đang di chuyển."
+                                break
+
+                            m400_evt = threading.Event()
+                            m400_state = {"reply": None, "err": None}
+
+                            def on_m400_rx(resp: str):
+                                t = resp.strip()
+                                tu = t.upper()
+                                if ERR_PATTERN.match(t):
+                                    m400_state["err"] = t
+                                    m400_evt.set()
+                                elif tu == "BUSY" or tu == "OK" or tu.startswith("OK:DWELL_DONE"):
+                                    m400_state["reply"] = tu
+                                    m400_evt.set()
+
+                            self._add_rx_callback(on_m400_rx)
+                            try:
+                                if not self.send_line("M400", quiet=True):
+                                    aborted = True
+                                    abort_reason = "Mất kết nối khi đồng bộ M400."
+                                    break
+                                m400_evt.wait(timeout=0.25)
+                            finally:
+                                self._remove_rx_callback(on_m400_rx)
+
+                            if m400_state["err"]:
+                                aborted = True
+                                abort_reason = f"Cảnh báo an toàn từ STM32F103VET6: {m400_state['err']}"
+                                break
+                            if m400_state["reply"] and m400_state["reply"] != "BUSY":
+                                break
+                            time.sleep(0.03)
+
+                        if aborted:
+                            break
 
                     if progress_callback:
                         try:
