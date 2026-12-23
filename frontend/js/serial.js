@@ -54,7 +54,7 @@ class SerialUI {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ command: '$CFG,SHOW' })
-        }).catch(() => {});
+        }).catch(() => { });
         window.app?.toast?.('🔍 Đã gửi lệnh đọc thông tin STM32F103VET6 (M115 & $CFG,SHOW)', 'info');
       };
     }
@@ -139,9 +139,11 @@ class SerialUI {
           this.btnConnect.classList.remove('btn-primary');
           this.btnConnect.classList.add('btn-danger');
           this.logMessage("SYS", `Đã kết nối thành công tới ${port} @ ${baud} bps`);
+          // Wait 380ms for STM32F103 USB/DTR soft re-enumeration (250ms in setup()) to finish before sending $CFG!
+          await new Promise(r => setTimeout(r, 380));
           await this.queryBoardInfo();
           const latestCfg = await this.loadMotorSettingsFromBackend();
-          await this.pushSettingsToSTM32(latestCfg, true, false);
+          await this.pushSettingsToSTM32(latestCfg, true, true);
           this.startSensorPolling();
         } else {
           alert("Không thể kết nối cổng: " + (data.error || "Lỗi không xác định"));
@@ -259,7 +261,7 @@ class SerialUI {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: 'M115' })
       });
-    } catch (_) {}
+    } catch (_) { }
   }
 
   logMessage(direction, msg) {
@@ -270,7 +272,17 @@ class SerialUI {
         this.setEnableButtonState(false);
       }
 
+      // If STM32 resets mid-session (printing "LAKRobo6 ... READY"), re-sync active $CFG immediately!
+      if (msg.includes('READY (FW')) {
+        setTimeout(() => {
+          if (this.isConnected && !this._isPushingCfg) {
+            this.pushSettingsToSTM32(this.getMotorSettings(), true, false);
+          }
+        }, 120);
+      }
+
       // Match all STM32F103VET6 E-STOP & Safety Fault responses (ERR:ESTOP_SW, ERR:ESTOP_HW, ERR:HARD_LIMIT_J*, ERR:HOME_TIMEOUT_J*, STATE=ESTOP/FAULT)
+      const wasFaulted = this.estopActive;
       if (
         msg.includes('ERR:ESTOP_') ||
         msg.includes('ERR:FAULT_ACTIVE') ||
@@ -281,6 +293,23 @@ class SerialUI {
         msg.includes('STATE=FAULT')
       ) {
         this.setEStopButtonState(true);
+        // Only show toast ONCE on fresh fault event (do NOT spam on background M114 "POS: ... | ERR=..." polls)
+        const isDirectErrEvent = msg.startsWith('ERR:');
+        if (isDirectErrEvent || !wasFaulted) {
+          const hlMatch = msg.match(/HARD_LIMIT_J(\d)/);
+          if (hlMatch && (!this._lastFaultToastAt || Date.now() - this._lastFaultToastAt > 2500)) {
+            this._lastFaultToastAt = Date.now();
+            const ax = hlMatch[1];
+            window.app?.toast?.(
+              `⛔ Trục J${ax} dừng bảo vệ do đèn LIM ${ax} đang ĐỎ (HARD_LIMIT_J${ax})! Vào Tab 3. Cài Đặt bỏ tích "Dừng khẩn khi chạm Limit cứng" (hoặc đảo ô Lim J${ax}), rồi bấm "🔓 Tắt E-STOP".`,
+              'error',
+              6000
+            );
+          } else if (msg.includes('HOME_TIMEOUT') && (!this._lastFaultToastAt || Date.now() - this._lastFaultToastAt > 2500)) {
+            this._lastFaultToastAt = Date.now();
+            window.app?.toast?.('⛔ Quá thời gian dò cảm biến Home (HOME_TIMEOUT)! Bấm "🔓 Tắt E-STOP" (M999) để mở khóa.', 'error', 5000);
+          }
+        }
       } else if (msg.includes('OK:ESTOP_CLEARED') || msg.includes('STATE=IDLE')) {
         this.setEStopButtonState(false);
       }
@@ -445,7 +474,8 @@ class SerialUI {
 
   async pollSensorsOnce(silent = true) {
     if (!this.isConnected) return;
-    if (silent && (this.isStreaming || this.estopActive)) return;
+    // Keep polling M114 even during FAULT/ESTOP so the live fault reason & LIM LEDs update immediately!
+    if (silent && this.isStreaming) return;
     try {
       if (silent) this.silentPollPending = true;
       await fetch('/api/send', {
@@ -480,6 +510,7 @@ class SerialUI {
       home_order: '3,2,6,5,4,1',
       limit_active_level: 0,
       en_active_level: 0,
+      hard_limits_enabled: true,
       invert_limit_led: false,
       ppr: [3200, 3200, 3200, 3200, 3200, 3200],
       gear: [6.4, 20.0, 18.1, 4.0, 4.0, 10.0],
@@ -551,6 +582,7 @@ class SerialUI {
     const elHomeOrder = document.getElementById('cfg-home-order');
     const elLimitLvl = document.getElementById('cfg-limit-active-level');
     const elEnLvl = document.getElementById('cfg-en-active-level');
+    const elHardLim = document.getElementById('cfg-hard-limits');
     const elInvLed = document.getElementById('cfg-invert-limit-led');
 
     if (elSpeed) elSpeed.value = cfg.speed;
@@ -562,6 +594,7 @@ class SerialUI {
     if (elHomeOrder) elHomeOrder.value = cfg.home_order || '3,2,6,5,4,1';
     if (elLimitLvl) elLimitLvl.value = String(cfg.limit_active_level);
     if (elEnLvl) elEnLvl.value = String(cfg.en_active_level);
+    if (elHardLim) elHardLim.checked = cfg.hard_limits_enabled !== false;
     if (elInvLed) elInvLed.checked = !!cfg.invert_limit_led;
 
     const applySettingsToUI = (data) => {
@@ -575,7 +608,9 @@ class SerialUI {
       if (elHomeOrder && data.home_order !== undefined) elHomeOrder.value = data.home_order;
       if (elLimitLvl && data.limit_active_level !== undefined) elLimitLvl.value = String(data.limit_active_level);
       if (elEnLvl && data.en_active_level !== undefined) elEnLvl.value = String(data.en_active_level);
+      if (elHardLim && data.hard_limits_enabled !== undefined) elHardLim.checked = !!data.hard_limits_enabled;
       if (elInvLed && data.invert_limit_led !== undefined) elInvLed.checked = !!data.invert_limit_led;
+      if (this.baudSelect && data.baudrate) this.baudSelect.value = String(data.baudrate);
       for (let i = 0; i < 6; i++) {
         const p = document.getElementById(`cfg-ppr-${i}`);
         const g = document.getElementById(`cfg-gear-${i}`);
@@ -595,12 +630,14 @@ class SerialUI {
     this._applySettingsToUI = applySettingsToUI;
     this.loadMotorSettingsFromBackend();
 
-    const saveToBackend = (data) => {
-      fetch('/api/motor_settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-      }).catch(() => { });
+    const saveToBackend = async (data) => {
+      try {
+        await fetch('/api/motor_settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+      } catch (_) { }
     };
 
     const normalizeHomeOrder = (rawStr) => {
@@ -619,20 +656,32 @@ class SerialUI {
       const normalizedOrder = normalizeHomeOrder(elHomeOrder?.value);
       if (elHomeOrder) elHomeOrder.value = normalizedOrder;
       const maxStepCeiling = Math.max(4000, (this.detectedStepTimerHz || 25000) - 1000);
+      const perAxisSpeeds = [0, 1, 2, 3, 4, 5].map(i =>
+        Math.max(50, Math.min(maxStepCeiling, parseFloat(document.getElementById(`cfg-spd-${i}`)?.value ?? 2000) || 2000))
+      );
+      const highestAxisSpd = Math.max(...perAxisSpeeds);
+      let globalMaxSteps = Math.max(200, Math.min(maxStepCeiling, parseFloat(elMax?.value ?? 4000) || 4000));
+      // Prevent global Max step/s from silently choking a per-joint speed that the user explicitly raised!
+      if (globalMaxSteps < highestAxisSpd) {
+        globalMaxSteps = highestAxisSpd;
+        if (elMax) elMax.value = globalMaxSteps;
+      }
       const next = {
         speed: Math.max(5, Math.min(300, parseFloat(elSpeed?.value ?? 100) || 100)),
-        max_steps_sec: Math.max(200, Math.min(maxStepCeiling, parseFloat(elMax?.value ?? 4000) || 4000)),
+        max_steps_sec: globalMaxSteps,
         accel: Math.max(100, Math.min(50000, parseFloat(elAccel?.value ?? 2500) || 2500)),
         home_speed_pct: Math.max(5, Math.min(100, parseFloat(elHomePct?.value ?? 30) || 30)),
         home_backoff_deg: Math.max(0, Math.min(45, parseFloat(elBackoffDeg?.value ?? 2.0) || 0)),
         home_backoff_ms: Math.max(500, Math.min(20000, parseInt(elBackoffMs?.value ?? '4000', 10) || 4000)),
         home_order: normalizedOrder,
+        baudrate: parseInt(this.baudSelect?.value ?? '115200', 10) || 115200,
         limit_active_level: parseInt(elLimitLvl?.value ?? '0', 10) || 0,
         en_active_level: parseInt(elEnLvl?.value ?? '0', 10) || 0,
+        hard_limits_enabled: elHardLim ? !!elHardLim.checked : true,
         invert_limit_led: elInvLed ? !!elInvLed.checked : false,
         ppr: [0, 1, 2, 3, 4, 5].map(i => Math.max(200, parseFloat(document.getElementById(`cfg-ppr-${i}`)?.value ?? 3200) || 3200)),
         gear: [0, 1, 2, 3, 4, 5].map(i => Math.max(0.1, parseFloat(document.getElementById(`cfg-gear-${i}`)?.value ?? 1) || 1)),
-        axis_speed: [0, 1, 2, 3, 4, 5].map(i => Math.max(50, Math.min(maxStepCeiling, parseFloat(document.getElementById(`cfg-spd-${i}`)?.value ?? 2000) || 2000))),
+        axis_speed: perAxisSpeeds,
         sim_home_offset: [0, 1, 2, 3, 4, 5].map(i => Math.max(-360, Math.min(360, parseFloat(document.getElementById(`cfg-sim-off-${i}`)?.value ?? 0) || 0))),
         invert: [0, 1, 2, 3, 4, 5].map(i => !!document.getElementById(`cfg-inv-${i}`)?.checked),
         invert_limit: [0, 1, 2, 3, 4, 5].map(i => !!document.getElementById(`cfg-inv-lim-${i}`)?.checked)
@@ -652,13 +701,25 @@ class SerialUI {
       }
     };
 
-    [elSpeed, elMax, elAccel, elHomePct, elBackoffDeg, elBackoffMs, elHomeOrder, elLimitLvl, elEnLvl].forEach(el => {
-      if (el) el.addEventListener('change', onSettingChanged);
+    let inputDebounceTimer = null;
+    const onInputAutoSave = () => {
+      if (inputDebounceTimer) clearTimeout(inputDebounceTimer);
+      inputDebounceTimer = setTimeout(() => { readFromUI(); }, 250);
+    };
+
+    [elSpeed, elMax, elAccel, elHomePct, elBackoffDeg, elBackoffMs, elHomeOrder, elLimitLvl, elEnLvl, elHardLim, this.baudSelect].forEach(el => {
+      if (el) {
+        el.addEventListener('change', onSettingChanged);
+        el.addEventListener('input', onInputAutoSave);
+      }
     });
     for (let i = 0; i < 6; i++) {
       ['ppr', 'gear', 'spd', 'inv', 'inv-lim'].forEach(prefix => {
         const el = document.getElementById(`cfg-${prefix}-${i}`);
-        if (el) el.addEventListener('change', onSettingChanged);
+        if (el) {
+          el.addEventListener('change', onSettingChanged);
+          el.addEventListener('input', onInputAutoSave);
+        }
       });
       const elSimOff = document.getElementById(`cfg-sim-off-${i}`);
       if (elSimOff) {
@@ -686,18 +747,23 @@ class SerialUI {
 
     const btnSave = document.getElementById('btn-save-robot-settings');
     if (btnSave) {
-      btnSave.onclick = () => {
+      btnSave.onclick = async () => {
         const next = readFromUI();
+        await saveToBackend(next);
         if (this.isConnected) {
-          this.pushSettingsToSTM32(next, true);
+          await this.pushSettingsToSTM32(next, true, true);
         }
-        alert('✅ Đã lưu tham số động cơ, xung/vòng và mức cảm biến!');
+        window.app?.toast?.('✅ Đã lưu vĩnh viễn toàn bộ tham số động cơ, tốc độ & cảm biến!', 'success', 3200);
       };
     }
 
     const btnPush = document.getElementById('btn-push-stm32-settings');
     if (btnPush) {
-      btnPush.onclick = () => this.pushSettingsToSTM32(readFromUI(), false, true);
+      btnPush.onclick = async () => {
+        const next = readFromUI();
+        await saveToBackend(next);
+        await this.pushSettingsToSTM32(next, false, true);
+      };
     }
   }
 
@@ -721,15 +787,20 @@ class SerialUI {
       `$CFG,DIR,${dirs.join(',')}`,
       `$CFG,LIMINV,${limInvs.join(',')}`,
       `$CFG,LEVEL,${cfg.en_active_level},${cfg.limit_active_level}`,
+      `$CFG,HLIM,${cfg.hard_limits_enabled === false ? 0 : 1}`,
       `$CFG,ACCEL,${cfg.accel},${maxStepsClamped}`,
       `$CFG,HOME,${cfg.home_backoff_deg ?? 2.0},${cfg.home_backoff_ms ?? 4000},${cfg.home_speed_pct ?? 30}`,
       `$CFG,HORDER,${cfg.home_order || '3,2,6,5,4,1'}`
     ];
+    // Keep wide +-360 deg bounds on MCU so untouched/unhomed axes in single-axis G0 Jk=... are NEVER clamped into moving!
+    // (Exact per-model DH limits are strictly enforced on the PC App sliders, IK, and /api/stream).
+    cmds.push('$CFG,LIMITS,-360,360,-360,360,-360,360,-360,360,-360,360,-360,360');
     if (saveToFlash) {
       // Writes CRC32-protected RobotConfig into STM32F103VET6 Flash page 0x0807F800
       cmds.push('$CFG,SAVE');
     }
     try {
+      this._isPushingCfg = true;
       for (const cmd of cmds) {
         this.logMessage('TX', cmd);
         await fetch('/api/send', {
@@ -737,6 +808,8 @@ class SerialUI {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ command: cmd })
         });
+        // Pace 18ms between $CFG lines so STM32F103 64-byte USB CDC RX buffer never drops early lines ($CFG,STEPS)!
+        await new Promise(r => setTimeout(r, 18));
       }
       if (!silent) {
         const flashNote = saveToFlash ? ' & ghi vĩnh viễn vào Flash STM32F103VET6 ($CFG,SAVE)' : '';
@@ -746,6 +819,8 @@ class SerialUI {
       if (!silent) {
         window.app?.toast?.('Lỗi gửi cấu hình xuống STM32F103VET6: ' + e.message, 'error');
       }
+    } finally {
+      this._isPushingCfg = false;
     }
   }
 
@@ -768,8 +843,9 @@ class SerialUI {
     }
   }
 
-  sendJointJog(jointsDeg, throttled = true, forceInLiveMode = false) {
-    // Hard safety interlock: NEVER transmit jog commands while App is in Simulation Mode!
+  sendSingleJointJog(jointIdx, angleDeg, throttled = true, forceInLiveMode = false) {
+    // Sends ONLY the single modified joint via `G0 J<k>=<hwDeg> F<speed>` so the other 5 axes on STM32F103VET6
+    // remain completely stationary (0 steps) and never trip unrelated limit switches!
     if (window.app && typeof window.app.isLiveModeActive === 'function' && !window.app.isLiveModeActive()) {
       return;
     }
@@ -777,12 +853,37 @@ class SerialUI {
       const chk = document.getElementById('chk-sync-hw-jog');
       if (!chk || !chk.checked) return;
     }
-    if (!this.isConnected || this.estopActive || !Array.isArray(jointsDeg) || jointsDeg.length < 6) return;
+    if (!this.isConnected || this.estopActive || jointIdx < 0 || jointIdx > 5) return;
     const speed = this.getMotorSettings().speed || 100;
     const signs = window.app?.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
-    const hwJoints = jointsDeg.slice(0, 6).map((v, idx) => ((parseFloat(v) || 0) * (signs[idx] || 1)).toFixed(2));
-    const cmd = `$MJ,${hwJoints.join(',')},${speed}`;
+    const hwVal = ((parseFloat(angleDeg) || 0) * (signs[jointIdx] || 1)).toFixed(2);
+    const cmd = `G0 J${jointIdx + 1}=${hwVal} F${Math.round(speed)}`;
+    this._dispatchJogCmd(cmd, throttled);
+  }
 
+  sendSubsetJointsJog(jointsDeg, axisIndices, throttled = false, forceInLiveMode = false) {
+    if (!Array.isArray(axisIndices) || axisIndices.length === 0 || axisIndices.length >= 6) {
+      return this.sendJointJog(jointsDeg, throttled, forceInLiveMode);
+    }
+    if (window.app && typeof window.app.isLiveModeActive === 'function' && !window.app.isLiveModeActive()) {
+      return;
+    }
+    if (!forceInLiveMode) {
+      const chk = document.getElementById('chk-sync-hw-jog');
+      if (!chk || !chk.checked) return;
+    }
+    if (!this.isConnected || this.estopActive || !Array.isArray(jointsDeg)) return;
+    const speed = this.getMotorSettings().speed || 100;
+    const signs = window.app?.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
+    const tokens = axisIndices.map(idx => {
+      const hwVal = ((parseFloat(jointsDeg[idx]) || 0) * (signs[idx] || 1)).toFixed(2);
+      return `J${idx + 1}=${hwVal}`;
+    });
+    const cmd = `G0 ${tokens.join(' ')} F${Math.round(speed)}`;
+    this._dispatchJogCmd(cmd, throttled);
+  }
+
+  _dispatchJogCmd(cmd, throttled = true) {
     const dispatch = () => {
       this._lastJogSentAt = Date.now();
       fetch('/api/send', {
@@ -808,5 +909,22 @@ class SerialUI {
       if (this._jogTimer) clearTimeout(this._jogTimer);
       this._jogTimer = setTimeout(dispatch, 90 - elapsed);
     }
+  }
+
+  sendJointJog(jointsDeg, throttled = true, forceInLiveMode = false) {
+    // Hard safety interlock: NEVER transmit jog commands while App is in Simulation Mode!
+    if (window.app && typeof window.app.isLiveModeActive === 'function' && !window.app.isLiveModeActive()) {
+      return;
+    }
+    if (!forceInLiveMode) {
+      const chk = document.getElementById('chk-sync-hw-jog');
+      if (!chk || !chk.checked) return;
+    }
+    if (!this.isConnected || this.estopActive || !Array.isArray(jointsDeg) || jointsDeg.length < 6) return;
+    const speed = this.getMotorSettings().speed || 100;
+    const signs = window.app?.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
+    const hwJoints = jointsDeg.slice(0, 6).map((v, idx) => ((parseFloat(v) || 0) * (signs[idx] || 1)).toFixed(2));
+    const cmd = `$MJ,${hwJoints.join(',')},${speed}`;
+    this._dispatchJogCmd(cmd, throttled);
   }
 }

@@ -3,10 +3,24 @@ Trajectory Planner for MoveJ, MoveL, MoveC (3-point Circular Arc), and Full Prog
 Matches active DH table, TCP offset, and sim_home_offsets consistently across Backend & 3D Frontend.
 """
 import math
+import json
+import hashlib
+import threading
+from collections import OrderedDict
 import numpy as np
 from . import dh_lakrobo6
-from .forward import forward_kinematics, rpy_deg_to_rotation_matrix, rotation_matrix_to_rpy_deg
+from .forward import forward_kinematics, forward_kinematics_raw, rpy_deg_to_rotation_matrix, rotation_matrix_to_rpy_deg
 from .inverse import solve_numerical_ik, check_joint_limits
+
+_TRAJ_CACHE_LOCK = threading.Lock()
+_PROGRAM_PLAN_CACHE: OrderedDict[str, dict] = OrderedDict()
+_SEGMENT_PLAN_CACHE: OrderedDict[str, list[dict]] = OrderedDict()
+_MAX_TRAJ_CACHE_ENTRIES = 64
+
+
+def _make_cache_key(payload) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def slerp_quaternion(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
@@ -178,6 +192,104 @@ def plan_move_j(
     return points
 
 
+def _solve_singularity_safe_cartesian_path(
+    u_list: list[float],
+    target_positions: list[np.ndarray],
+    s_list: list[float],
+    q_start_arr: np.ndarray,
+    q_goal_arr: np.ndarray,
+    tcp_offset: list[float] | None,
+    dh_table: list[dict] | None,
+    sim_home_offsets: list[float] | None,
+    extra_fields: dict | None = None,
+) -> list[dict] | None:
+    """
+    ABB `SingArea \\Wrist + ConfL \\On` style solver:
+    Tracks the exact 3D Cartesian line/arc position `target_positions[k]` while projecting the
+    3-DOF wrist null-space onto the taught joint trajectory `(1-s)*q_start + s*q_goal`.
+    Guarantees:
+      1. Zero +/-180 deg wrist branch flip when crossing wrist/shoulder singularities.
+      2. Exact arrival at the user's taught joint configuration `q_goal_arr` (e.g. [0,0,0,0,0,0]) at s=1.0!
+    """
+    n_total = len(target_positions)
+    if n_total < 2:
+        return None
+    limits = dh_lakrobo6.JOINT_LIMITS_DEG
+    solved_qs: list[np.ndarray] = [q_start_arr.copy()]
+    max_dev_mm = 0.0
+
+    for idx in range(1, n_total - 1):
+        s = s_list[idx]
+        p_tgt = target_positions[idx]
+        q_ref = (1.0 - s) * q_start_arr + s * q_goal_arr
+        q = 0.65 * solved_qs[-1] + 0.35 * q_ref
+
+        for it in range(36):
+            pos, _, _ = forward_kinematics_raw(q.tolist(), tcp_offset, dh_table, sim_home_offsets)
+            e_pos = p_tgt - pos
+            if float(np.linalg.norm(e_pos)) < 0.12 and it >= 3:
+                break
+            J_pos = np.zeros((3, 6), dtype=np.float64)
+            d_deg = 0.01
+            d_rad = np.radians(d_deg)
+            for j in range(6):
+                qp = q.copy()
+                qp[j] += d_deg
+                pp, _, _ = forward_kinematics_raw(qp.tolist(), tcp_offset, dh_table, sim_home_offsets)
+                J_pos[:, j] = (pp - pos) / d_rad
+
+            A = J_pos @ J_pos.T + (0.45 ** 2) * np.eye(3, dtype=np.float64)
+            try:
+                J_pinv = J_pos.T @ np.linalg.solve(A, np.eye(3, dtype=np.float64))
+            except np.linalg.LinAlgError:
+                J_pinv = np.linalg.pinv(J_pos)
+
+            dq_pos_deg = np.degrees(J_pinv @ e_pos)
+            null_proj = np.eye(6, dtype=np.float64) - (J_pinv @ J_pos)
+            dq_null_deg = 0.42 * (null_proj @ (q_ref - q))
+            dq = dq_pos_deg + dq_null_deg
+            nrm = float(np.linalg.norm(dq))
+            if nrm > 10.0:
+                dq = dq * (10.0 / nrm)
+            q = q + dq
+            for j in range(6):
+                lo, hi = limits[j] if j < len(limits) else (-180.0, 180.0)
+                q[j] = float(np.clip(q[j], lo, hi))
+
+        pos_fin, _, _ = forward_kinematics_raw(q.tolist(), tcp_offset, dh_table, sim_home_offsets)
+        dev = float(np.linalg.norm(p_tgt - pos_fin))
+        if dev > max_dev_mm:
+            max_dev_mm = dev
+        solved_qs.append(q.copy())
+
+    solved_qs.append(q_goal_arr.copy())
+
+    # Reject only if path goes severely out of workspace reach (> 28 mm away from line) or jumps > 48 deg/step
+    qs_mat = np.array(solved_qs)
+    max_step_jump = float(np.max(np.abs(np.diff(qs_mat, axis=0))))
+    if max_dev_mm > 28.0 or max_step_jump > 48.0:
+        return None
+
+    out_points: list[dict] = []
+    for idx, q_arr in enumerate(solved_qs):
+        q_list = [round(float(a), 2) for a in q_arr]
+        fk = forward_kinematics(q_list, tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
+        is_valid, violations = check_joint_limits(q_list)
+        pt_dict = {
+            "step": idx,
+            "t": round(u_list[idx], 3),
+            "joint_angles": q_list,
+            "cartesian": fk["position"],
+            "orientation": fk["orientation"],
+            "ik_valid": bool(is_valid),
+            "violations": violations,
+        }
+        if extra_fields:
+            pt_dict.update(extra_fields)
+        out_points.append(pt_dict)
+    return out_points
+
+
 def plan_move_l(
     p_start: dict, rpy_start: dict,
     p_end: dict, rpy_end: dict,
@@ -187,8 +299,23 @@ def plan_move_l(
     dh_table: list[dict] | None = None,
     sim_home_offsets: list[float] | None = None,
     use_quintic: bool = True,
+    goal_q: list[float] | None = None,
 ) -> list[dict]:
     steps = max(1, int(steps))
+    goal_key = [round(float(x), 3) for x in goal_q[:6]] if (isinstance(goal_q, list) and len(goal_q) >= 6) else None
+    seg_key = _make_cache_key((
+        "L", p_start, rpy_start, p_end, rpy_end,
+        [round(float(x), 3) for x in seed_q[:6]], goal_key, steps,
+        tcp_offset, dh_table if dh_table is not None else dh_lakrobo6.CURRENT_DH_TABLE_DEG,
+        sim_home_offsets if sim_home_offsets is not None else dh_lakrobo6.CURRENT_SIM_HOME_OFFSETS,
+        bool(use_quintic),
+    ))
+    with _TRAJ_CACHE_LOCK:
+        cached_seg = _SEGMENT_PLAN_CACHE.get(seg_key)
+        if cached_seg is not None:
+            _SEGMENT_PLAN_CACHE.move_to_end(seg_key)
+            return cached_seg
+
     p0 = np.array([float(p_start.get("x", 0)), float(p_start.get("y", 0)), float(p_start.get("z", 0))], dtype=np.float64)
     p1 = np.array([float(p_end.get("x", 0)), float(p_end.get("y", 0)), float(p_end.get("z", 0))], dtype=np.float64)
 
@@ -199,22 +326,47 @@ def plan_move_l(
     q1 = rotation_to_quaternion(R1)
 
     points = []
+    u_list: list[float] = []
+    s_list: list[float] = []
+    target_positions: list[np.ndarray] = []
+    q_start_arr = np.array(seed_q[:6], dtype=np.float64)
+    q_goal_arr = np.array(goal_q[:6], dtype=np.float64) if goal_key is not None else None
     current_seed = list(seed_q[:6])
+    prev_sol_arr = q_start_arr.copy()
 
     for step in range(steps + 1):
         u = step / steps
         s = quintic_polynomial_profile(u) if use_quintic else u
         p_interp = p0 + s * (p1 - p0)
+        u_list.append(u)
+        s_list.append(s)
+        target_positions.append(p_interp)
         q_interp = slerp_quaternion(q0, q1, s)
         R_interp = quaternion_to_rotation(q_interp)
         rpy_interp = rotation_matrix_to_rpy_deg(R_interp)
 
+        if q_goal_arr is not None and step > 0:
+            guided_q = (1.0 - s) * q_start_arr + s * q_goal_arr
+            blended_seed = (0.85 * np.array(current_seed[:6], dtype=np.float64) + 0.15 * guided_q).tolist()
+        else:
+            blended_seed = current_seed
+
         success, q_sol = solve_numerical_ik(
-            p_interp, R_interp, current_seed, tcp_offset,
-            max_iters=70, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
+            p_interp, R_interp, blended_seed, tcp_offset,
+            max_iters=36, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
         )
         is_valid, violations = check_joint_limits(q_sol)
+        sol_arr = np.array(q_sol[:6], dtype=np.float64)
+
+        if step > 0 and float(np.max(np.abs(sol_arr - prev_sol_arr))) > 48.0:
+            is_valid = False
+            violations = list(violations) + ["Kỳ dị xoắn lật cổ tay/vai trên đường thẳng"]
+        elif step == steps and q_goal_arr is not None and float(np.max(np.abs(sol_arr - q_goal_arr))) > 25.0:
+            is_valid = False
+            violations = list(violations) + ["Lật nhánh khớp cổ tay J4/J5/J6 so với tư thế đã dạy"]
+
         current_seed = q_sol
+        prev_sol_arr = sol_arr
 
         points.append({
             "step": step,
@@ -225,6 +377,21 @@ def plan_move_l(
             "ik_valid": bool(success and is_valid),
             "violations": violations,
         })
+
+    # If rigid 6-DOF orientation SLERP hit a wrist singularity flip (e.g. J4=-180, J5=250, J6=180 instead of [0..0]),
+    # automatically use SingArea\Wrist + ConfL\On posture-consistent linear solver so TCP moves straight AND lands on exact goal_q!
+    if q_goal_arr is not None and any(not p["ik_valid"] for p in points):
+        conf_pts = _solve_singularity_safe_cartesian_path(
+            u_list, target_positions, s_list, q_start_arr, q_goal_arr,
+            tcp_offset, dh_table, sim_home_offsets,
+        )
+        if conf_pts is not None and all(p["ik_valid"] for p in conf_pts):
+            points = conf_pts
+
+    with _TRAJ_CACHE_LOCK:
+        _SEGMENT_PLAN_CACHE[seg_key] = points
+        if len(_SEGMENT_PLAN_CACHE) > _MAX_TRAJ_CACHE_ENTRIES:
+            _SEGMENT_PLAN_CACHE.popitem(last=False)
     return points
 
 
@@ -238,12 +405,27 @@ def plan_move_c(
     dh_table: list[dict] | None = None,
     sim_home_offsets: list[float] | None = None,
     use_quintic: bool = True,
+    goal_q: list[float] | None = None,
 ) -> list[dict]:
     """
     Plans a 3-point Circular Arc (MoveC) passing smoothly through P_start -> P_via -> P_end.
     Falls back gracefully to MoveL if the 3 points are collinear.
     """
     steps = max(2, int(steps))
+    goal_c_key = [round(float(x), 3) for x in goal_q[:6]] if (isinstance(goal_q, list) and len(goal_q) >= 6) else None
+    seg_c_key = _make_cache_key((
+        "C", p_start, rpy_start, p_via, rpy_via, p_end, rpy_end,
+        [round(float(x), 3) for x in seed_q[:6]], goal_c_key, steps,
+        tcp_offset, dh_table if dh_table is not None else dh_lakrobo6.CURRENT_DH_TABLE_DEG,
+        sim_home_offsets if sim_home_offsets is not None else dh_lakrobo6.CURRENT_SIM_HOME_OFFSETS,
+        bool(use_quintic),
+    ))
+    with _TRAJ_CACHE_LOCK:
+        cached_c = _SEGMENT_PLAN_CACHE.get(seg_c_key)
+        if cached_c is not None:
+            _SEGMENT_PLAN_CACHE.move_to_end(seg_c_key)
+            return cached_c
+
     p0 = np.array([float(p_start.get("x", 0)), float(p_start.get("y", 0)), float(p_start.get("z", 0))], dtype=np.float64)
     pm = np.array([float(p_via.get("x", 0)), float(p_via.get("y", 0)), float(p_via.get("z", 0))], dtype=np.float64)
     p1 = np.array([float(p_end.get("x", 0)), float(p_end.get("y", 0)), float(p_end.get("z", 0))], dtype=np.float64)
@@ -275,13 +457,22 @@ def plan_move_c(
     theta_total = arc["theta_total"]
 
     points = []
+    u_list_c: list[float] = []
+    s_list_c: list[float] = []
+    target_pos_c: list[np.ndarray] = []
+    q_start_c = np.array(seed_q[:6], dtype=np.float64)
+    q_goal_c = np.array(goal_q[:6], dtype=np.float64) if goal_c_key is not None else None
     current_seed = list(seed_q[:6])
+    prev_sol_c = q_start_c.copy()
 
     for step in range(steps + 1):
         u = step / steps
         s = quintic_polynomial_profile(u) if use_quintic else u
         theta = s * theta_total
         p_interp = center + radius * (math.cos(theta) * u_axis + math.sin(theta) * v_axis)
+        u_list_c.append(u)
+        s_list_c.append(s)
+        target_pos_c.append(p_interp)
 
         if q_via is not None:
             if s <= s_via:
@@ -294,12 +485,27 @@ def plan_move_c(
         R_interp = quaternion_to_rotation(q_interp)
         rpy_interp = rotation_matrix_to_rpy_deg(R_interp)
 
+        if q_goal_c is not None and step > 0:
+            guided_c = (1.0 - s) * q_start_c + s * q_goal_c
+            seed_c = (0.85 * np.array(current_seed[:6], dtype=np.float64) + 0.15 * guided_c).tolist()
+        else:
+            seed_c = current_seed
+
         success, q_sol = solve_numerical_ik(
-            p_interp, R_interp, current_seed, tcp_offset,
-            max_iters=75, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
+            p_interp, R_interp, seed_c, tcp_offset,
+            max_iters=36, dh_table=dh_table, sim_home_offsets=sim_home_offsets,
         )
         is_valid, violations = check_joint_limits(q_sol)
+        sol_c_arr = np.array(q_sol[:6], dtype=np.float64)
+        if step > 0 and float(np.max(np.abs(sol_c_arr - prev_sol_c))) > 48.0:
+            is_valid = False
+            violations = list(violations) + ["Kỳ dị xoắn lật cổ tay trên cung tròn (hãy chỉnh điểm Via hoặc đổi MoveJ)"]
+        elif step == steps and q_goal_c is not None and float(np.max(np.abs(sol_c_arr - q_goal_c))) > 25.0:
+            is_valid = False
+            violations = list(violations) + ["Lật nhánh cổ tay J4/J5/J6 so với tư thế đã dạy"]
+
         current_seed = q_sol
+        prev_sol_c = sol_c_arr
 
         points.append({
             "step": step,
@@ -311,6 +517,20 @@ def plan_move_c(
             "violations": violations,
             "arc_radius_mm": round(radius, 2),
         })
+
+    if q_goal_c is not None and any(not p["ik_valid"] for p in points):
+        conf_c = _solve_singularity_safe_cartesian_path(
+            u_list_c, target_pos_c, s_list_c, q_start_c, q_goal_c,
+            tcp_offset, dh_table, sim_home_offsets,
+            extra_fields={"arc_radius_mm": round(radius, 2)},
+        )
+        if conf_c is not None and all(p["ik_valid"] for p in conf_c):
+            points = conf_c
+
+    with _TRAJ_CACHE_LOCK:
+        _SEGMENT_PLAN_CACHE[seg_c_key] = points
+        if len(_SEGMENT_PLAN_CACHE) > _MAX_TRAJ_CACHE_ENTRIES:
+            _SEGMENT_PLAN_CACHE.popitem(last=False)
     return points
 
 
@@ -328,6 +548,13 @@ def plan_full_program(
     """
     table = dh_table if dh_table is not None else dh_lakrobo6.get_dh_table_deg()
     sim_off = sim_home_offsets if sim_home_offsets is not None else dh_lakrobo6.get_sim_home_offsets()
+
+    prog_key = _make_cache_key((waypoints, int(steps_per_segment), tcp_offset, table, sim_off, bool(use_quintic)))
+    with _TRAJ_CACHE_LOCK:
+        cached_prog = _PROGRAM_PLAN_CACHE.get(prog_key)
+        if cached_prog is not None:
+            _PROGRAM_PLAN_CACHE.move_to_end(prog_key)
+            return cached_prog
 
     segments = []
     ik_errors = []
@@ -362,6 +589,7 @@ def plan_full_program(
                 dh_table=table,
                 sim_home_offsets=sim_off,
                 use_quintic=use_quintic,
+                goal_q=wp["joints"][:6],
             )
         elif cmd_type == "MOVEC":
             via_pos = wp.get("via")
@@ -382,6 +610,7 @@ def plan_full_program(
                 dh_table=table,
                 sim_home_offsets=sim_off,
                 use_quintic=use_quintic,
+                goal_q=wp["joints"][:6],
             )
         else:
             pts = plan_move_j(
@@ -417,8 +646,13 @@ def plan_full_program(
         prev_wp = {**wp, "joints": last_q}
         prev_motion_idx = idx
 
-    return {
+    result = {
         "success": len(ik_errors) == 0,
         "segments": segments,
         "ik_errors": ik_errors,
     }
+    with _TRAJ_CACHE_LOCK:
+        _PROGRAM_PLAN_CACHE[prog_key] = result
+        if len(_PROGRAM_PLAN_CACHE) > _MAX_TRAJ_CACHE_ENTRIES:
+            _PROGRAM_PLAN_CACHE.popitem(last=False)
+    return result

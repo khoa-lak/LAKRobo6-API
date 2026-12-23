@@ -97,6 +97,8 @@ def solve_numerical_ik(
     limits = dh_lakrobo6.JOINT_LIMITS_DEG
     damping = 0.5  # scaled consistently with rot_weight = 100.0
     max_step_deg = 12.0
+    prev_err_mag = float("inf")
+    stall_count = 0
 
     for _ in range(max_iters):
         cur_pos, cur_rot, _ = forward_kinematics_raw(q_deg.tolist(), tcp_offset, dh_table, sim_home_offsets)
@@ -114,11 +116,19 @@ def solve_numerical_ik(
         if pos_err_norm < tol_pos and rot_err_norm < tol_rot:
             return True, [float(a) for a in q_deg]
 
-        J = _compute_numeric_jacobian(q_deg, cur_pos, cur_rot, tcp_offset, dh_table, sim_home_offsets)
         error = np.hstack([e_pos, e_rot * 100.0])
+        err_mag = float(np.linalg.norm(error))
+        if abs(prev_err_mag - err_mag) < 1e-3:
+            stall_count += 1
+            if stall_count >= 3:
+                break
+        else:
+            stall_count = 0
+        prev_err_mag = err_mag
+
+        J = _compute_numeric_jacobian(q_deg, cur_pos, cur_rot, tcp_offset, dh_table, sim_home_offsets)
 
         # Adaptive Levenberg-Marquardt damped least squares
-        err_mag = float(np.linalg.norm(error))
         lam = max(damping, min(10.0, 0.02 * err_mag + damping))
         A = J @ J.T + (lam ** 2) * np.eye(6, dtype=np.float64)
         try:
@@ -136,6 +146,9 @@ def solve_numerical_ik(
             for i in range(6):
                 lo, hi = limits[i] if i < len(limits) else (-180.0, 180.0)
                 q_next[i] = float(np.clip(q_next[i], lo, hi))
+        if float(np.max(np.abs(q_next - q_deg))) < 1e-4:
+            q_deg = q_next
+            break
         q_deg = q_next
 
     cur_pos, cur_rot, _ = forward_kinematics_raw(q_deg.tolist(), tcp_offset, dh_table, sim_home_offsets)

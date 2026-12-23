@@ -72,17 +72,33 @@ if ($RunningApp) {
     $RunningApp | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 800
 }
+
+$ExePath = Join-Path $RepoRoot "dist\LAKRobo6Studio\LAKRobo6Studio.exe"
+$DistAppDir = Join-Path $RepoRoot "dist\LAKRobo6Studio"
+$DistUserData = Join-Path $DistAppDir "user_data"
+$PreservedUserData = Join-Path $RepoRoot "build\_preserved_dist_user_data"
+
+# Preserve existing user_data inside dist\LAKRobo6Studio\ BEFORE PyInstaller wipes dist\LAKRobo6Studio!
+if (Test-Path $PreservedUserData) {
+    Remove-Item -Path $PreservedUserData -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path $DistUserData) {
+    Write-Host "[Preserve] Backing up existing user_data (settings, custom models, exports) before rebuild..." -ForegroundColor Cyan
+    Copy-Item -Path $DistUserData -Destination $PreservedUserData -Recurse -Force
+}
+
 $ErrorActionPreference = "Continue"
 & python -m PyInstaller --clean --noconfirm (Join-Path $PSScriptRoot "LAKRobo6.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 $ErrorActionPreference = "Stop"
 
-$ExePath = Join-Path $RepoRoot "dist\LAKRobo6Studio\LAKRobo6Studio.exe"
-$DistAppDir = Join-Path $RepoRoot "dist\LAKRobo6Studio"
 # Consolidate .exe + STLs + robot JSON library in ONE self-contained folder (portable mode)
 New-Item -ItemType File -Force -Path (Join-Path $DistAppDir "portable.flag") | Out-Null
-$DistUserData = Join-Path $DistAppDir "user_data"
-if (-not (Test-Path $DistUserData)) {
+if (Test-Path $PreservedUserData) {
+    Copy-Item -Path $PreservedUserData -Destination $DistUserData -Recurse -Force
+    Remove-Item -Path $PreservedUserData -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[Preserve] Restored existing user_data (settings & models) into rebuilt dist\LAKRobo6Studio\user_data!" -ForegroundColor Green
+} elseif (-not (Test-Path $DistUserData)) {
     Copy-Item -Path (Join-Path $RepoRoot "build\default_user_data") -Destination $DistUserData -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $DistUserData "exports") | Out-Null

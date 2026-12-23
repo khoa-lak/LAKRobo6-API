@@ -24,6 +24,8 @@ class TrajectoryManager {
     document.getElementById('btn-add-movel').onclick = () => this.addWaypoint('MoveL');
     const btnAddMoveC = document.getElementById('btn-add-movec');
     if (btnAddMoveC) btnAddMoveC.onclick = () => this.addWaypoint('MoveC');
+    const btnAddHomeWp = document.getElementById('btn-add-home-wp');
+    if (btnAddHomeWp) btnAddHomeWp.onclick = () => this.addHomeWaypoint();
 
     document.getElementById('btn-add-gripper-open').onclick = () => this.addGripperWaypoint('OPEN');
     document.getElementById('btn-add-gripper-close').onclick = () => this.addGripperWaypoint('CLOSE');
@@ -103,6 +105,9 @@ class TrajectoryManager {
       time_budget_sec: 4.0,
       auto_avoid_on_sim: true
     };
+    if (this._avoidSettingsCache) {
+      return { ...defaults, ...this._avoidSettingsCache };
+    }
     try {
       const saved = localStorage.getItem('lakrobo6_avoid_settings');
       return saved ? { ...defaults, ...JSON.parse(saved) } : defaults;
@@ -139,21 +144,51 @@ class TrajectoryManager {
         time_budget_sec: Math.min(15, Math.max(1, parseFloat(ids.time_budget_sec?.value ?? 4.0) || 4.0)),
         auto_avoid_on_sim: ids.auto_avoid_on_sim ? !!ids.auto_avoid_on_sim.checked : true
       };
+      this._avoidSettingsCache = cfg;
       try {
         localStorage.setItem('lakrobo6_avoid_settings', JSON.stringify(cfg));
       } catch (_) {}
+      fetch('/api/app_settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avoid_settings: cfg })
+      }).catch(() => {});
     };
 
     applyToInputs(this.getAvoidanceSettings());
+    // Load persisted avoidance settings from backend disk (survives port changes & restarts)
+    fetch('/api/app_settings')
+      .then(r => r.ok ? r.json() : null)
+      .then(res => {
+        if (res?.success && res.settings?.avoid_settings) {
+          const merged = { ...this.getAvoidanceSettings(), ...res.settings.avoid_settings };
+          this._avoidSettingsCache = merged;
+          try { localStorage.setItem('lakrobo6_avoid_settings', JSON.stringify(merged)); } catch (_) {}
+          applyToInputs(merged);
+        }
+      })
+      .catch(() => {});
+
     Object.values(ids).forEach(el => {
-      if (el) el.onchange = saveFromInputs;
+      if (el) {
+        el.addEventListener('change', saveFromInputs);
+        el.addEventListener('input', saveFromInputs);
+      }
     });
 
     const btnReset = document.getElementById('btn-reset-avoid-settings');
     if (btnReset) {
       btnReset.onclick = () => {
         localStorage.removeItem('lakrobo6_avoid_settings');
-        applyToInputs(this.getAvoidanceSettings());
+        this._avoidSettingsCache = null;
+        const defs = this.getAvoidanceSettings();
+        applyToInputs(defs);
+        fetch('/api/app_settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ avoid_settings: defs })
+        }).catch(() => {});
+        window.app?.toast?.('Đã khôi phục cài đặt tránh vật cản về mặc định', 'info');
       };
     }
   }
@@ -215,6 +250,32 @@ class TrajectoryManager {
       this.waypoints.push(wp);
     }
     this.updateListUI();
+  }
+
+  addHomeWaypoint(insertAfterIdx = -1) {
+    const savedJoints = [...this.robot.joints];
+    const homeJoints = [0, 0, 0, 0, 0, 0];
+    this.robot.setJointAngles(homeJoints);
+    const homeTcp = this.robot.getTCPWorldPose();
+    this.robot.setJointAngles(savedJoints);
+    const defaultSpeed = window.serialUI?.getMotorSettings?.().speed || 100;
+
+    const wp = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      type: 'MoveJ',
+      joints: homeJoints,
+      cartesian: { x: homeTcp.x, y: homeTcp.y, z: homeTcp.z },
+      orientation: { roll: homeTcp.roll, pitch: homeTcp.pitch, yaw: homeTcp.yaw },
+      speed: defaultSpeed,
+      comment: 'Về Home'
+    };
+    if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
+      this.waypoints.splice(insertAfterIdx + 1, 0, wp);
+    } else {
+      this.waypoints.push(wp);
+    }
+    this.updateListUI();
+    window.app?.toast?.('⌂ Đã thêm điểm Về Home [0°, 0°, 0°, 0°, 0°, 0°] chuẩn MoveJ an toàn!', 'success', 2800);
   }
 
   addGripperWaypoint(state, insertAfterIdx = -1) {
@@ -467,21 +528,52 @@ class TrajectoryManager {
     return [t.x || 0, t.y || 0, t.z || 0, t.roll || 0, t.pitch || 0, t.yaw || 0];
   }
 
-  async _fetchPlannedProgram(stepsPerSeg = 22) {
-    const res = await fetch('/api/plan_trajectory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        waypoints: this.waypoints,
-        steps_per_segment: stepsPerSeg,
-        tcp_offset: this._getTcpOffsetArray(),
-        dh_table: this.robot.dhTable,
-        sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
-        use_quintic: false
-      })
+  _computeProgramSignature(stepsPerSeg = 24) {
+    return JSON.stringify({
+      s: stepsPerSeg,
+      w: this.waypoints,
+      t: this._getTcpOffsetArray(),
+      d: this.robot?.dhTable,
+      o: this.robot?.simHomeOffsets || [0, 0, 0, 0, 0, 0]
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+  }
+
+  async _fetchPlannedProgram(stepsPerSeg = 24) {
+    const sig = this._computeProgramSignature(stepsPerSeg);
+    if (this._cachedPlanSig === sig && this._cachedPlanResult) {
+      return this._cachedPlanResult;
+    }
+    if (this._inflightPlanSig === sig && this._inflightPlanPromise) {
+      return await this._inflightPlanPromise;
+    }
+    this._inflightPlanSig = sig;
+    this._inflightPlanPromise = (async () => {
+      const res = await fetch('/api/plan_trajectory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          waypoints: this.waypoints,
+          steps_per_segment: stepsPerSeg,
+          tcp_offset: this._getTcpOffsetArray(),
+          dh_table: this.robot.dhTable,
+          sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
+          use_quintic: false
+        })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      this._cachedPlanSig = sig;
+      this._cachedPlanResult = data;
+      return data;
+    })();
+    try {
+      return await this._inflightPlanPromise;
+    } finally {
+      if (this._inflightPlanSig === sig) {
+        this._inflightPlanSig = null;
+        this._inflightPlanPromise = null;
+      }
+    }
   }
 
   /* --------- True 3D Trajectory Preview (Color-coded MoveJ / MoveL / MoveC + Via Markers) --------- */
@@ -513,7 +605,7 @@ class TrajectoryManager {
     let planned = null;
     if (motionWps.length >= 2) {
       try {
-        planned = await this._fetchPlannedProgram(22);
+        planned = await this._fetchPlannedProgram(24);
       } catch (_) {
         planned = null;
       }
@@ -576,10 +668,30 @@ class TrajectoryManager {
 
       if (Array.isArray(planned.ik_errors) && planned.ik_errors.length > 0) {
         const e0 = planned.ik_errors[0];
+        const reasonTxt = (e0.sample_violation && e0.sample_violation[0])
+          ? e0.sample_violation[0]
+          : `có ${e0.failed_steps} điểm trung gian vượt giới hạn khớp/tầm với`;
         this.showCollisionReport(
           'warn',
-          `⚠️ Đoạn <b>#${e0.from_index + 1} → #${e0.to_index + 1} (${e0.type})</b> có ${e0.failed_steps} điểm trung gian vượt giới hạn khớp/tầm với (đã tô đỏ trên 3D).`
+          `<div>⚠️ Đoạn <b>#${e0.from_index + 1} → #${e0.to_index + 1} (${e0.type})</b>: ${reasonTxt} (đã tô đỏ trên 3D).</div>` +
+          `<button type="button" id="btn-quick-fix-movej" class="btn btn-primary" style="margin-top:5px;width:100%;justify-content:center;padding:4px 8px;font-size:10.5px;">⚡ Đổi điểm #${e0.to_index + 1} sang MoveJ (về đúng góc đã dạy)</button>`
         );
+        const btnFix = document.getElementById('btn-quick-fix-movej');
+        if (btnFix) {
+          btnFix.onclick = () => {
+            if (this.waypoints[e0.to_index]) {
+              this.waypoints[e0.to_index].type = 'MoveJ';
+              this.showCollisionReport('', '');
+              this.updateListUI();
+              window.app?.toast?.(`✅ Đã đổi điểm #${e0.to_index + 1} sang MoveJ — hết xoắn cổ tay!`, 'success', 3000);
+            }
+          };
+        }
+      } else {
+        const rep = document.getElementById('collision-report');
+        if (rep && rep.innerHTML.includes('btn-quick-fix-movej')) {
+          this.showCollisionReport('', '');
+        }
       }
     }
 
@@ -622,7 +734,9 @@ class TrajectoryManager {
         infoText = `J1:${Number(wp.joints[0]).toFixed(0)}° J2:${Number(wp.joints[1]).toFixed(0)}° J3:${Number(wp.joints[2]).toFixed(0)}°`;
       } else if (tUpper === 'MOVEL') {
         badgeClass = 'type-movel';
-        infoText = `X:${wp.cartesian?.x ?? 0} Y:${wp.cartesian?.y ?? 0} Z:${wp.cartesian?.z ?? 0}`;
+        const isAllZero = Array.isArray(wp.joints) && wp.joints.every(a => Math.abs(a) < 0.5);
+        const jTag = isAllZero ? ' [J1..6 = 0°]' : '';
+        infoText = `X:${wp.cartesian?.x ?? 0} Y:${wp.cartesian?.y ?? 0} Z:${wp.cartesian?.z ?? 0}mm${jTag}`;
       } else if (tUpper === 'MOVEC') {
         badgeClass = 'type-movec';
         const v = wp.via || { x: 0, y: 0, z: 0 };
@@ -652,7 +766,7 @@ class TrajectoryManager {
         <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
           <span class="wp-drag-grip" title="Giữ kéo để đổi thứ tự">⋮⋮</span>
           <span style="color:var(--text-dim);font-size:10px;font-family:var(--font-mono);">#${idx + 1}</span>
-          <span class="waypoint-type ${badgeClass}">${esc(wp.type)}</span>
+          <span class="waypoint-type ${badgeClass} ${isMotion ? 'wp-type-clickable' : ''}" style="${isMotion ? 'cursor:pointer;' : ''}" title="${isMotion ? 'Nhấp để đổi nhanh MoveJ ↔ MoveL' : ''}">${esc(wp.type)}</span>
           ${avoidBadge}
           <span style="font-size:10.5px;color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(infoText)}">${infoText}</span>
         </div>
@@ -666,6 +780,13 @@ class TrajectoryManager {
         </div>
       `;
 
+      mainRow.querySelector('.wp-type-clickable')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this.isPlaying || !isMotion) return;
+        wp.type = (String(wp.type).toUpperCase() === 'MOVEJ') ? 'MoveL' : 'MoveJ';
+        this.updateListUI();
+        window.app?.toast?.(`Đã đổi điểm #${idx + 1} sang ${wp.type}`, 'info', 1800);
+      });
       mainRow.querySelector('.btn-wp-goto')?.addEventListener('click', () => this.goToWaypoint(idx));
       mainRow.querySelector('.btn-wp-touchup')?.addEventListener('click', () => this.touchUpWaypoint(idx));
       mainRow.querySelector('.btn-wp-up')?.addEventListener('click', () => this.moveWaypoint(idx, idx - 1));
@@ -828,12 +949,32 @@ class TrajectoryManager {
     if (lbl) {
       lbl.textContent = `⚡ ${msg.step}/${msg.total}`;
     }
-    if (typeof msg.waypoint_index === 'number' && msg.waypoint_index >= 0) {
-      document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
-      document.getElementById(`wp-item-${msg.waypoint_index}`)?.classList.add('active');
+    // NOTE: Do NOT snap 3D joints to msg.app_joints here (msg.app_joints is queued ahead in STM32's
+    // 16-block lookahead buffer!). Instead, 3D robot animates smoothly at 60 FPS from live `hw_live_pose`
+    // step-counter telemetry so the 3D arm mirrors the real physical arm continuously without teleporting!
+  }
+
+  updateActiveWaypointFromLiveJoints(liveAppJoints) {
+    if (!this.isHardwareStreaming || !Array.isArray(liveAppJoints) || this.waypoints.length === 0) return;
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.waypoints.length; i++) {
+      const q = this.waypoints[i]?.joints;
+      if (!Array.isArray(q) || q.length < 6) continue;
+      let d = 0;
+      for (let k = 0; k < 6; k++) {
+        const diff = (liveAppJoints[k] || 0) - (q[k] || 0);
+        d += diff * diff;
+      }
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
     }
-    if (Array.isArray(msg.app_joints) && msg.app_joints.length === 6) {
-      window.app?.setJointsFromExternal?.(msg.app_joints);
+    if (bestIdx >= 0 && bestIdx !== this._lastHighlightedWp) {
+      this._lastHighlightedWp = bestIdx;
+      document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
+      document.getElementById(`wp-item-${bestIdx}`)?.classList.add('active');
     }
   }
 
@@ -841,6 +982,7 @@ class TrajectoryManager {
     const wasStreaming = this.isHardwareStreaming;
     this.isHardwareStreaming = false;
     this.isPlaying = false;
+    this._lastHighlightedWp = -1;
     if (window.serialUI) window.serialUI.isStreaming = false;
 
     const btnReal = document.getElementById('btn-play-real');
@@ -937,22 +1079,57 @@ class TrajectoryManager {
       return;
     }
 
-    // --- 3D Simulation Mode (True MoveJ / MoveL / MoveC trajectories!) ---
+    // --- 3D Simulation Mode (Instant cached MoveJ / MoveL / MoveC playback!) ---
     const avoidCfg = this.getAvoidanceSettings();
-    const hasObstacles = window.stlManager && window.stlManager.workcellObjects.length > 0;
+    const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
+    const hasObstacles = obstacles.length > 0;
     const motionCount = this.waypoints.filter(w => Array.isArray(w.joints)).length;
     const alreadyAvoided = this.waypoints.some(w => this.isAutoAvoidWaypoint(w));
-    if (avoidCfg.auto_avoid_on_sim && motionCount >= 2 && (hasObstacles ? !alreadyAvoided : alreadyAvoided)) {
+    const avoidSig = JSON.stringify({ p: this._computeProgramSignature(24), obs: obstacles, cfg: avoidCfg });
+    if (
+      avoidCfg.auto_avoid_on_sim &&
+      motionCount >= 2 &&
+      this._avoidVerifiedSig !== avoidSig &&
+      (hasObstacles ? !alreadyAvoided : alreadyAvoided)
+    ) {
       const ok = await this.autoAvoidObstacles({ silentIfClear: true });
       if (!ok) return;
+      this._avoidVerifiedSig = JSON.stringify({ p: this._computeProgramSignature(24), obs: obstacles, cfg: avoidCfg });
+    } else {
+      this._avoidVerifiedSig = avoidSig;
     }
 
     let planned = null;
     try {
-      planned = await this._fetchPlannedProgram(28);
+      // Reuses the exact cached plan already computed by renderTrajectoryPreview3D in 0 ms!
+      planned = await this._fetchPlannedProgram(24);
     } catch (_) {
       planned = null;
     }
+
+    if (Array.isArray(planned?.ik_errors) && planned.ik_errors.length > 0) {
+      const badList = planned.ik_errors
+        .filter(e => e.type === 'MOVEL' || e.type === 'MOVEC')
+        .map(e => e.to_index);
+      if (badList.length > 0) {
+        const labels = badList.map(idx => `#${idx + 1}`).join(', ');
+        const fixNow = confirm(
+          `⚠️ Điểm ${labels} đang để lệnh đi thẳng MoveL/MoveC cắt xuyên qua vùng kỳ dị tâm đế, làm bộ giải IK bị lật cổ tay sang góc đối xứng (VD: J4=-180°, J5=250°, J6=180°) thay vì về đúng góc khớp [0°..0°] bạn đã dạy!\n\n` +
+          `Bấm OK để tự động đổi điểm ${labels} sang MoveJ (cánh tay sẽ về đúng 100% góc khớp bạn đã đặt).`
+        );
+        if (fixNow) {
+          badList.forEach(idx => {
+            if (this.waypoints[idx]) this.waypoints[idx].type = 'MoveJ';
+          });
+          this.showCollisionReport('', '');
+          this.updateListUI();
+          try {
+            planned = await this._fetchPlannedProgram(24);
+          } catch (_) {}
+        }
+      }
+    }
+
     const segByToIdx = new Map();
     (planned?.segments || []).forEach(seg => segByToIdx.set(seg.to_index, seg));
 

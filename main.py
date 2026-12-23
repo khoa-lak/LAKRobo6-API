@@ -181,7 +181,13 @@ def main():
             js_api=api
         )
         api.set_window(window)
-        webview.start(debug=os.environ.get("LAKROBO6_DEBUG", "0") == "1")
+        wv_storage = USER_DATA_DIR / "webview_storage"
+        wv_storage.mkdir(parents=True, exist_ok=True)
+        webview.start(
+            debug=os.environ.get("LAKROBO6_DEBUG", "0") == "1",
+            private_mode=False,
+            storage_path=str(wv_storage.resolve()),
+        )
         safe_print("[GUI] Application closed.")
         server.should_exit = True
         server_thread.join(timeout=2.0)

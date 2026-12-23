@@ -407,7 +407,7 @@ class AppController {
         tcp_offset: this.robot.tcpOffset,
         save_to_disk: false
       })
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   pushUndoState() {
@@ -1069,6 +1069,8 @@ class AppController {
           this.trajectoryManager?.handleStreamProgress?.(msg);
         } else if (msg.type === 'stream_done') {
           this.trajectoryManager?.handleStreamDone?.(msg);
+        } else if (msg.type === 'hw_live_pose') {
+          this.handleHardwareLivePose(msg);
         }
       } catch (err) {
         console.error("WS parse error:", err);
@@ -1449,9 +1451,12 @@ class AppController {
         const newJoints = [...this.robot.joints];
         newJoints[i] = cleanVal;
         this.syncFromJoints(newJoints);
+        if (!this._touchedFkAxes) this._touchedFkAxes = new Set();
+        this._touchedFkAxes.add(i);
         const chkSyncHw = document.getElementById('chk-sync-hw-jog');
         if (window.serialUI && chkSyncHw && chkSyncHw.checked) {
-          window.serialUI.sendJointJog(newJoints, throttled);
+          // Send ONLY joint J(i+1) via `G0 Jk=...` so untouched joints never move or hit limit switches!
+          window.serialUI.sendSingleJointJog(i, cleanVal, throttled);
         }
       };
 
@@ -1950,6 +1955,7 @@ class AppController {
   handleIKResult(result) {
     const alertEl = document.getElementById('singularity-alert');
     if (result.success) {
+      this._touchedFkAxes = null; // Multi-axis IK move
       this.syncFromJoints(result.joint_angles);
       if (this.isLiveModeActive() && document.getElementById('chk-sync-hw-jog')?.checked) {
         this.serialUI?.sendJointJog?.(result.joint_angles, true);
@@ -1976,7 +1982,78 @@ class AppController {
     }
   }
 
-  handleFKResult(result) {}
+  handleFKResult(result) { }
+
+  handleHardwareLivePose(msg) {
+    const hwQ = msg?.hw_joints;
+    if (!Array.isArray(hwQ) || hwQ.length < 6) return;
+    const signs = this.robot?.appToHwSign || [-1, 1, -1, 1, -1, 1];
+    const appQ = hwQ.slice(0, 6).map((v, i) => Number((v * (signs[i] || 1)).toFixed(2)));
+
+    if (this.serialUI) {
+      this.serialUI.lastHwJoints = hwQ.slice(0, 6);
+      this.serialUI.lastAppJoints = appQ;
+    }
+    const ro = document.getElementById('hw-joints-readout');
+    if (ro) {
+      ro.textContent = appQ.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
+    }
+    if (msg.state) {
+      const badge = document.getElementById('hw-state-badge');
+      if (badge && !badge.textContent.includes('FAULT')) {
+        badge.textContent = msg.state;
+        badge.style.color = (msg.state === 'MOVING' || msg.state === 'HOMING') ? '#fbbf24' : '#4ade80';
+      }
+    }
+
+    // Smoothly animate the 3D robot arm at 60 FPS during real hardware trajectory streaming (or homing)!
+    const isStreaming = !!this.trajectoryManager?.isHardwareStreaming;
+    const isHoming = msg.state === 'HOMING';
+    const recentManualDrag = (Date.now() - (this.serialUI?._lastJogSentAt || 0)) < 450;
+    const followLiveMove = this.isLiveModeActive() && (isStreaming || isHoming || (msg.state === 'MOVING' && !recentManualDrag));
+
+    if (followLiveMove) {
+      this._hwTargetJoints = appQ;
+      this.trajectoryManager?.updateActiveWaypointFromLiveJoints?.(appQ);
+      this._ensureHwFollowerLoop();
+    } else if (isStreaming && msg.state === 'IDLE') {
+      this._hwTargetJoints = appQ;
+      this._ensureHwFollowerLoop();
+    }
+  }
+
+  _ensureHwFollowerLoop() {
+    if (this._hwFollowerRaf) return;
+    this._hwFollowerLastTs = performance.now();
+    const tick = (now) => {
+      const tgt = this._hwTargetJoints;
+      if (!Array.isArray(tgt) || tgt.length < 6) {
+        this._hwFollowerRaf = null;
+        return;
+      }
+      const dt = Math.min(0.1, Math.max(0.001, (now - (this._hwFollowerLastTs || now)) / 1000));
+      this._hwFollowerLastTs = now;
+      // Exponential smoothing (~22 rad/s bandwidth) interpolates 18 Hz STM32 telemetry into silky 60 FPS 3D motion
+      const alpha = 1.0 - Math.exp(-22.0 * dt);
+      const cur = this.robot.joints;
+      let maxRemaining = 0;
+      const next = new Array(6);
+      for (let i = 0; i < 6; i++) {
+        const diff = tgt[i] - cur[i];
+        const absDiff = Math.abs(diff);
+        if (absDiff > maxRemaining) maxRemaining = absDiff;
+        next[i] = absDiff < 0.03 ? tgt[i] : (cur[i] + diff * alpha);
+      }
+      this.syncFromJoints(next);
+
+      if (maxRemaining > 0.03 || this.trajectoryManager?.isHardwareStreaming) {
+        this._hwFollowerRaf = requestAnimationFrame(tick);
+      } else {
+        this._hwFollowerRaf = null;
+      }
+    };
+    this._hwFollowerRaf = requestAnimationFrame(tick);
+  }
 
   setupObstacleQuickButtons() {
     const btnBox = document.getElementById('btn-add-prim-box');
@@ -2003,11 +2080,12 @@ class AppController {
     const btnStreamUsb = document.getElementById('btn-stream-usb');
 
     if (target === 'live') {
+      this._touchedFkAxes = new Set();
       if (!silent) {
         if (!this.serialUI?.isConnected) {
           this.toast('⚠️ Chưa kết nối USB STM32 — đã mở Chế độ Thực Tế (Chờ kết nối cổng COM)', 'warning', 3200);
         } else {
-          this.toast('🤖 Đã chuyển sang CHẾ ĐỘ THỰC TẾ — các lệnh chạy máy thật đã mở khóa!', 'warning', 3200);
+          this.toast('🤖 Đã chuyển sang CHẾ ĐỘ THỰC TẾ — Jog từng khớp chỉ phát xung đúng khớp bạn kéo!', 'warning', 3200);
         }
       }
       this.operationMode = 'live';
@@ -2087,11 +2165,21 @@ class AppController {
           return;
         }
         if (this.serialUI.estopActive) {
-          this.toast('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP trước.', 'error');
+          this.toast('⛔ Mạch đang khóa E-STOP / FAULT (kiểm tra đèn LIM màu ĐỎ trên thanh trên cùng)! Hãy bấm nút cam "🔓 Tắt E-STOP" (M999) trước.', 'error', 4500);
           return;
         }
-        this.serialUI.sendJointJog(this.robot.joints, false, true);
-        this.toast('📤 Đã gửi góc khớp 3D hiện tại xuống mạch STM32', 'success');
+        const touched = (this._touchedFkAxes instanceof Set && this._touchedFkAxes.size > 0)
+          ? Array.from(this._touchedFkAxes).sort((a, b) => a - b)
+          : null;
+        if (touched) {
+          this.serialUI.sendSubsetJointsJog(this.robot.joints, touched, false, true);
+          const names = touched.map(idx => `J${idx + 1}`).join(', ');
+          this.toast(`📤 Đã gửi riêng góc khớp [${names}] xuống mạch STM32F103VET6`, 'success');
+        } else {
+          this.serialUI.sendJointJog(this.robot.joints, false, true);
+          this.toast('📤 Đã gửi góc 6 khớp 3D hiện tại xuống mạch STM32F103VET6', 'success');
+        }
+        this._touchedFkAxes = new Set();
       };
     }
 
@@ -2105,6 +2193,7 @@ class AppController {
         if (Array.isArray(hwAppQ) && hwAppQ.length === 6) {
           this.pushUndoState();
           this.syncFromJoints(hwAppQ);
+          this._touchedFkAxes = new Set();
           this.toast(`📥 Đã đồng bộ mô hình 3D theo vị trí mạch: [${hwAppQ.join('°, ')}°]`, 'success', 3200);
         } else {
           this.toast('Chưa nhận được phản hồi POS từ mạch (hãy kết nối COM và bấm đọc M114)', 'warning');
@@ -2118,24 +2207,24 @@ class AppController {
   /* --------- Multi-Robot Architecture Bar (6-DOF Active + Open Templates) --------- */
   setupRobotArchitectureBar() {
     const defaultCatalog = [
-      { id: 'articulated_6dof', name: 'Cánh Tay 6 Trục (6R Articulated)', dof: 6, joint_types: ['R','R','R','R','R','R'], status: 'active' },
+      { id: 'articulated_6dof', name: 'Cánh Tay 6 Trục (6R Articulated)', dof: 6, joint_types: ['R', 'R', 'R', 'R', 'R', 'R'], status: 'active' },
       {
-        id: 'scara_4dof', name: 'SCARA 4 Trục (RRPR)', dof: 4, joint_types: ['R','R','P','R'], status: 'template',
+        id: 'scara_4dof', name: 'SCARA 4 Trục (RRPR)', dof: 4, joint_types: ['R', 'R', 'P', 'R'], status: 'template',
         description: 'Robot gắp-đặt tốc độ cao mặt phẳng ngang: J1 & J2 quay song song trục Z, J3 tịnh tiến lên/xuống trục Z, J4 xoay mũi kẹp.',
         default_params: { 'Khâu L1': '225 mm', 'Khâu L2': '175 mm', 'Hành trình Z (J3)': '150 mm', 'Xoay cổ tay J4': '±360°' }
       },
       {
-        id: 'palletizing_4dof', name: 'Palletizing 4-5 Trục (Cơ cấu bình hành)', dof: 4, joint_types: ['R','R','R','R'], status: 'template',
+        id: 'palletizing_4dof', name: 'Palletizing 4-5 Trục (Cơ cấu bình hành)', dof: 4, joint_types: ['R', 'R', 'R', 'R'], status: 'template',
         description: 'Robot bốc xếp bao/thùng hàng nặng lên Pallet: cơ cấu tứ giác bình hành tự giữ mặt bích luôn song song với mặt sàn.',
         default_params: { 'Đế D1': '350 mm', 'Cánh tay trên A2': '450 mm', 'Cẳng tay A3': '500 mm', 'Tải trọng mẫu': '15 kg' }
       },
       {
-        id: 'delta_3dof', name: 'Delta Song Song (3-4 Trục)', dof: 4, joint_types: ['R','R','R','R'], status: 'template',
+        id: 'delta_3dof', name: 'Delta Song Song (3-4 Trục)', dof: 4, joint_types: ['R', 'R', 'R', 'R'], status: 'template',
         description: 'Robot chuỗi đóng song song 3 nhánh siêu tốc chuyên gắp phân loại sản phẩm chạy trên băng tải với gia tốc lớn.',
         default_params: { 'Bán kính đế R_b': '160 mm', 'Bán kính bích R_e': '55 mm', 'Tay đòn trên': '200 mm', 'Thanh truyền song song': '420 mm' }
       },
       {
-        id: 'cobot_7dof', name: 'Cobot 7 Trục / 6R + Rail Tuyến Tính', dof: 7, joint_types: ['P','R','R','R','R','R','R'], status: 'template',
+        id: 'cobot_7dof', name: 'Cobot 7 Trục / 6R + Rail Tuyến Tính', dof: 7, joint_types: ['P', 'R', 'R', 'R', 'R', 'R', 'R'], status: 'template',
         description: 'Hệ cánh tay 6 bậc tự do gắn trên ray trượt tuyến tính thứ 7 (Linear Track) hoặc cánh tay 7 khớp xoay dư dẫn động né vật cản hẹp.',
         default_params: { 'Hành trình Rail J0': '1200 mm', 'Cấu trúc tay': '6R Spherical Wrist', 'Tối ưu Null-space': 'Manipulability Max', 'Chuẩn gói': '.robot.json v1' }
       }
@@ -2330,7 +2419,7 @@ class AppController {
       uiScaleSel.onchange = () => {
         const val = uiScaleSel.value || '1';
         document.body.style.zoom = val;
-        try { localStorage.setItem('lakrobo6_ui_scale', val); } catch (_) {}
+        try { localStorage.setItem('lakrobo6_ui_scale', val); } catch (_) { }
         setTimeout(() => this.viewport.onResize(), 30);
       };
     }

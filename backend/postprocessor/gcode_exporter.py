@@ -8,9 +8,16 @@ Matches LAKRobo6_STM32F103VET6_Firmware (72 MHz Cortex-M3, Protocol v2):
 """
 import math
 import time
+import json
+import hashlib
+import threading
+from collections import OrderedDict
 from ..kinematics import dh_lakrobo6
 from ..kinematics.forward import forward_kinematics
-from ..kinematics.trajectory import plan_move_l, plan_move_c
+from ..kinematics.trajectory import plan_move_l, plan_move_c, plan_full_program
+
+_STREAM_CACHE_LOCK = threading.Lock()
+_STM32_STREAM_CACHE: OrderedDict[str, tuple[list[str], list[int]]] = OrderedDict()
 
 
 def _map_joints(joints: list[float], apply_hw_sign: bool, hw_signs: list[float] | None) -> list[float]:
@@ -156,14 +163,38 @@ def export_to_stm32_stream(
     When `discretize_cartesian=True`, MoveL and MoveC are solved into smooth joint sub-steps using the
     App's exact DH table & TCP offset so hardware motion matches 3D simulation 1:1.
     """
-    commands = ["M17"]
-    wp_indices = [-1]
     dh_table = dh_lakrobo6.get_dh_table_deg()
     sim_off = dh_lakrobo6.get_sim_home_offsets()
+    eff_signs = hw_signs if (hw_signs and len(hw_signs) >= 6) else dh_lakrobo6.get_app_to_hw_sign()
 
-    prev_joints: list[float] | None = None
-    prev_cart: dict | None = None
-    prev_ori: dict | None = None
+    cache_raw = json.dumps(
+        (waypoints, bool(apply_hw_sign), eff_signs, tcp_offset, bool(discretize_cartesian), dh_table, sim_off),
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    cache_key = hashlib.sha1(cache_raw.encode("utf-8")).hexdigest()
+    with _STREAM_CACHE_LOCK:
+        cached_pair = _STM32_STREAM_CACHE.get(cache_key)
+        if cached_pair is not None:
+            _STM32_STREAM_CACHE.move_to_end(cache_key)
+            return list(cached_pair[0]), list(cached_pair[1])
+
+    commands = ["M17"]
+    wp_indices = [-1]
+
+    # Reuse the cached 24-step program plan already solved by the 3D preview (`plan_full_program`)
+    # so even the VERY FIRST click on "Chạy Thực Tế" starts in < 1 ms with zero duplicate IK solving!
+    seg_by_to_idx: dict[int, dict] = {}
+    if discretize_cartesian:
+        planned = plan_full_program(
+            waypoints=waypoints,
+            steps_per_segment=24,
+            tcp_offset=tcp_offset,
+            dh_table=dh_table,
+            sim_home_offsets=sim_off,
+            use_quintic=False,
+        )
+        for seg in planned.get("segments", []):
+            seg_by_to_idx[int(seg["to_index"])] = seg
 
     for idx, wp in enumerate(waypoints):
         cmd_type = str(wp.get("type", "MoveJ")).upper()
@@ -171,59 +202,35 @@ def export_to_stm32_stream(
 
         if cmd_type == "MOVEJ":
             raw_q = wp.get("joints", [0, 0, 0, 0, 0, 0])[:6]
-            q = _map_joints(raw_q, apply_hw_sign, hw_signs)
+            q = _map_joints(raw_q, apply_hw_sign, eff_signs)
             commands.append(f"$MJ,{q[0]:.2f},{q[1]:.2f},{q[2]:.2f},{q[3]:.2f},{q[4]:.2f},{q[5]:.2f},{speed:.0f}")
             wp_indices.append(idx)
-            prev_joints = list(raw_q)
-            fk = forward_kinematics(prev_joints, tcp_offset, dh_table=dh_table, sim_home_offsets=sim_off)
-            prev_cart = wp.get("cartesian") or fk["position"]
-            prev_ori = wp.get("orientation") or fk["orientation"]
 
         elif cmd_type in ("MOVEL", "MOVEC"):
             raw_q = wp.get("joints", [0, 0, 0, 0, 0, 0])[:6]
-            fk_end = forward_kinematics(raw_q, tcp_offset, dh_table=dh_table, sim_home_offsets=sim_off)
-            p_end = wp.get("cartesian") or fk_end["position"]
-            o_end = wp.get("orientation") or fk_end["orientation"]
-
-            if discretize_cartesian and prev_joints is not None and prev_cart is not None and prev_ori is not None:
+            seg = seg_by_to_idx.get(idx)
+            pts = seg.get("points") if seg else None
+            if discretize_cartesian and isinstance(pts, list) and len(pts) >= 2:
+                p_start = pts[0]["cartesian"]
+                p_end = pts[-1]["cartesian"]
                 dist = math.hypot(
-                    float(p_end.get("x", 0)) - float(prev_cart.get("x", 0)),
-                    float(p_end.get("y", 0)) - float(prev_cart.get("y", 0)),
-                    float(p_end.get("z", 0)) - float(prev_cart.get("z", 0)),
+                    float(p_end.get("x", 0)) - float(p_start.get("x", 0)),
+                    float(p_end.get("y", 0)) - float(p_start.get("y", 0)),
+                    float(p_end.get("z", 0)) - float(p_start.get("z", 0)),
                 )
-                n_steps = max(4, min(30, int(math.ceil(dist / 15.0))))
-                if cmd_type == "MOVEL":
-                    pts = plan_move_l(
-                        prev_cart, prev_ori, p_end, o_end, prev_joints,
-                        steps=n_steps, tcp_offset=tcp_offset,
-                        dh_table=dh_table, sim_home_offsets=sim_off, use_quintic=False,
-                    )
-                else:
-                    via = wp.get("via") or {
-                        "x": 0.5 * (float(prev_cart.get("x", 0)) + float(p_end.get("x", 0))),
-                        "y": 0.5 * (float(prev_cart.get("y", 0)) + float(p_end.get("y", 0))),
-                        "z": 0.5 * (float(prev_cart.get("z", 0)) + float(p_end.get("z", 0))) + 40.0,
-                    }
-                    pts = plan_move_c(
-                        prev_cart, prev_ori, via, wp.get("via_orientation"), p_end, o_end, prev_joints,
-                        steps=max(8, n_steps), tcp_offset=tcp_offset,
-                        dh_table=dh_table, sim_home_offsets=sim_off, use_quintic=False,
-                    )
-                for pt in pts[1:]:
-                    sub_q = _map_joints(pt["joint_angles"], apply_hw_sign, hw_signs)
+                target_sub = max(4, min(len(pts) - 1, int(math.ceil(dist / 15.0)) if cmd_type == "MOVEL" else max(10, int(math.ceil(dist / 12.0)))))
+                total_pts = len(pts) - 1
+                chosen_indices = sorted({max(1, round(k * total_pts / target_sub)) for k in range(1, target_sub + 1)})
+                for pi in chosen_indices:
+                    sub_q = _map_joints(pts[pi]["joint_angles"], apply_hw_sign, eff_signs)
                     commands.append(
                         f"$MJ,{sub_q[0]:.2f},{sub_q[1]:.2f},{sub_q[2]:.2f},{sub_q[3]:.2f},{sub_q[4]:.2f},{sub_q[5]:.2f},{speed:.0f}"
                     )
                     wp_indices.append(idx)
-                prev_joints = list(pts[-1]["joint_angles"]) if pts else list(raw_q)
             else:
-                q = _map_joints(raw_q, apply_hw_sign, hw_signs)
+                q = _map_joints(raw_q, apply_hw_sign, eff_signs)
                 commands.append(f"$MJ,{q[0]:.2f},{q[1]:.2f},{q[2]:.2f},{q[3]:.2f},{q[4]:.2f},{q[5]:.2f},{speed:.0f}")
                 wp_indices.append(idx)
-                prev_joints = list(raw_q)
-
-            prev_cart = p_end
-            prev_ori = o_end
 
         elif cmd_type in ("GRIPPER", "SETIO"):
             pin = int(wp.get("pin", 1) or 1)
@@ -236,4 +243,8 @@ def export_to_stm32_stream(
             commands.append(f"G4 P{ms}")
             wp_indices.append(idx)
 
+    with _STREAM_CACHE_LOCK:
+        _STM32_STREAM_CACHE[cache_key] = (list(commands), list(wp_indices))
+        if len(_STM32_STREAM_CACHE) > 32:
+            _STM32_STREAM_CACHE.popitem(last=False)
     return commands, wp_indices

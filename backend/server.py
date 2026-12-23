@@ -140,6 +140,7 @@ MODELS_DIR = USER_DATA_DIR / "robot_models"
 EXPORTS_DIR = USER_DATA_DIR / "exports"
 STATE_FILE = USER_DATA_DIR / "active_state.json"
 MOTOR_SETTINGS_FILE = USER_DATA_DIR / "motor_settings.json"
+APP_SETTINGS_FILE = USER_DATA_DIR / "app_settings.json"
 
 # Legacy paths for automatic migration
 LEGACY_STL_DIR = USER_DATA_DIR / "robot_stls"
@@ -450,6 +451,18 @@ def on_serial_rx(line: str):
         )
 
 
+def on_serial_telemetry(hw_joints: list[float], state: str, raw_line: str):
+    if server_loop and server_loop.is_running():
+        asyncio.run_coroutine_threadsafe(
+            broadcast_ws({
+                "type": "hw_live_pose",
+                "hw_joints": hw_joints,
+                "state": state,
+            }),
+            server_loop
+        )
+
+
 def on_serial_disconnect(port: str | None):
     if server_loop and server_loop.is_running():
         asyncio.run_coroutine_threadsafe(
@@ -468,6 +481,7 @@ async def broadcast_ws(message: dict):
 
 
 serial_manager.rx_callbacks.append(on_serial_rx)
+serial_manager.telemetry_callbacks.append(on_serial_telemetry)
 serial_manager.on_disconnect_callbacks.append(on_serial_disconnect)
 
 
@@ -591,6 +605,27 @@ def stream_waypoints(req: StreamRequest):
             "violations": limit_errors,
             "lines_queued": 0
         }
+
+    # Block streaming to physical hardware if any MoveL / MoveC segment crosses a singularity / wrist-flip / out-of-reach!
+    if req.discretize_cartesian:
+        planned_check = plan_full_program(
+            waypoints=req.waypoints,
+            steps_per_segment=24,
+            tcp_offset=req.tcp_offset,
+            use_quintic=False,
+        )
+        ik_errs = planned_check.get("ik_errors") or []
+        if ik_errs:
+            e0 = ik_errs[0]
+            sample_v = (e0.get("sample_violation") or ["vượt tầm / kỳ dị xoắn cổ tay"])[0]
+            return {
+                "success": False,
+                "error": (
+                    f"Chặn an toàn: Đoạn #{e0['from_index'] + 1} → #{e0['to_index'] + 1} ({e0['type']}) "
+                    f"bị lỗi ({sample_v}) — đường màu ĐỎ trên 3D! Hãy bấm ✎ đổi điểm #{e0['to_index'] + 1} sang MoveJ."
+                ),
+                "lines_queued": 0,
+            }
 
     wp_indices: list[int] = []
     if req.mode == "stm32_ascii":
@@ -1471,6 +1506,39 @@ async def save_motor_settings_api(request: Request):
         if isinstance(data, dict) and isinstance(data.get("sim_home_offset"), list):
             set_sim_home_offsets(data["sim_home_offset"])
         return {"success": True}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/app_settings")
+def get_app_settings_api():
+    if APP_SETTINGS_FILE.exists():
+        try:
+            data = json.loads(APP_SETTINGS_FILE.read_text(encoding="utf-8"))
+            return {"success": True, "settings": data if isinstance(data, dict) else {}}
+        except Exception as e:
+            return {"success": False, "error": str(e), "settings": {}}
+    return {"success": True, "settings": {}}
+
+
+@app.post("/api/app_settings")
+async def save_app_settings_api(request: Request):
+    try:
+        patch = await request.json()
+        if not isinstance(patch, dict):
+            return {"success": False, "error": "Payload must be a JSON object"}
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        existing = {}
+        if APP_SETTINGS_FILE.exists():
+            try:
+                loaded = json.loads(APP_SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                pass
+        existing.update(patch)
+        APP_SETTINGS_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"success": True, "settings": existing}
     except Exception as e:
         return {"success": False, "error": str(e)}
 

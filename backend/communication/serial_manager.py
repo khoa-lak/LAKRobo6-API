@@ -11,6 +11,8 @@ import serial.tools.list_ports
 
 ACK_PATTERN = re.compile(r"^(ok|done)\b", re.IGNORECASE)
 ERR_PATTERN = re.compile(r"^(err|error|alarm)\b", re.IGNORECASE)
+POS_JOINT_RE = re.compile(r"J([1-6])\s*=\s*([-+]?\d+(?:\.\d+)?)")
+STATE_RE = re.compile(r"STATE=([A-Z_]+)")
 ESTOP_OR_FAULT_TOKENS = (
     "ESTOP_TRIGGERED",
     "ESTOP_ACTIVE",
@@ -35,7 +37,9 @@ class SerialManager:
         self.estop_active = False
         self.stream_thread = None
         self.rx_callbacks = []
+        self.telemetry_callbacks = []
         self.on_disconnect_callbacks = []
+        self._quiet_status_pending = False
         self.rx_thread = None
         self._stop_event = threading.Event()
         self._abort_stream_event = threading.Event()
@@ -209,8 +213,30 @@ class SerialManager:
                 if ser.in_waiting:
                     line = ser.readline().decode("utf-8", errors="replace").strip()
                     if line:
-                        is_m400_poll = (line in ("BUSY", "OK") and self.is_streaming)
-                        if not is_m400_poll:
+                        is_pos_line = line.startswith("POS:")
+                        suppress_terminal = False
+                        if line == "BUSY" and self.is_streaming:
+                            suppress_terminal = True
+                        elif is_pos_line and self._quiet_status_pending:
+                            self._quiet_status_pending = False
+                            suppress_terminal = True
+
+                        if is_pos_line:
+                            matches = POS_JOINT_RE.findall(line)
+                            if len(matches) >= 6:
+                                q_map = {int(k): float(v) for k, v in matches}
+                                if all(i in q_map for i in range(1, 7)):
+                                    hw_q = [q_map[i] for i in range(1, 7)]
+                                    self.last_hw_joints = hw_q
+                                    st_m = STATE_RE.search(line)
+                                    st_str = st_m.group(1) if st_m else "IDLE"
+                                    for tcb in list(self.telemetry_callbacks):
+                                        try:
+                                            tcb(hw_q, st_str, line)
+                                        except Exception:
+                                            pass
+
+                        if not suppress_terminal:
                             self.log("RX", line)
                         if any(tok in line for tok in ESTOP_OR_FAULT_TOKENS):
                             self.estop_active = True
@@ -222,7 +248,7 @@ class SerialManager:
                             cbs = list(self.rx_callbacks)
                         for cb in cbs:
                             try:
-                                if is_m400_poll and cb is not None and getattr(cb, "__name__", "") == "on_serial_rx":
+                                if suppress_terminal and cb is not None and getattr(cb, "__name__", "") == "on_serial_rx":
                                     continue
                                 cb(line)
                             except Exception:
@@ -253,11 +279,57 @@ class SerialManager:
 
         self._abort_stream_event.clear()
 
+        def _poll_live_status_quiet():
+            self._quiet_status_pending = True
+            self.send_line("S", quiet=True)
+
+        def _drain_motion_queue(timeout_sec: float = 90.0) -> tuple[bool, str]:
+            """
+            Waits until STM32F103VET6 lookahead motion queue & active stepping finish (M400 -> OK),
+            while polling 'S' at ~18 Hz so the 3D robot animates smoothly in real-time lockstep!
+            """
+            m400_deadline = time.monotonic() + max(timeout_sec, 60.0)
+            while time.monotonic() < m400_deadline:
+                if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
+                    return False, "Đã dừng trong khi cánh tay đang di chuyển."
+
+                _poll_live_status_quiet()
+
+                m400_evt = threading.Event()
+                m400_state = {"reply": None, "err": None}
+
+                def on_m400_rx(resp: str):
+                    t = resp.strip()
+                    tu = t.upper()
+                    if ERR_PATTERN.match(t):
+                        m400_state["err"] = t
+                        m400_evt.set()
+                    elif tu == "BUSY" or tu == "OK" or tu.startswith("OK:DWELL_DONE"):
+                        m400_state["reply"] = tu
+                        m400_evt.set()
+
+                self._add_rx_callback(on_m400_rx)
+                try:
+                    if not self.send_line("M400", quiet=True):
+                        return False, "Mất kết nối khi đồng bộ M400."
+                    m400_evt.wait(timeout=0.20)
+                finally:
+                    self._remove_rx_callback(on_m400_rx)
+
+                if m400_state["err"]:
+                    return False, f"Cảnh báo an toàn từ STM32F103VET6: {m400_state['err']}"
+                if m400_state["reply"] and m400_state["reply"] != "BUSY":
+                    _poll_live_status_quiet()
+                    return True, ""
+                time.sleep(0.05)
+            return False, "Quá thời gian chờ cánh tay hoàn tất quỹ đạo (M400)."
+
         def _streamer():
             self.is_streaming = True
             total = len(command_lines)
             aborted = False
             abort_reason = ""
+            has_queued_motion = False
             try:
                 for idx, cmd in enumerate(command_lines):
                     if self._abort_stream_event.is_set() or not self.is_streaming or not self.is_connected or self.estop_active:
@@ -270,14 +342,33 @@ class SerialManager:
                     if not cmd_str or cmd_str.startswith(";"):
                         continue
 
+                    cmd_upper = cmd_str.upper()
+                    is_homing_cmd = cmd_upper == "G28" or cmd_upper.startswith("G28 ")
+                    is_coord_move = cmd_upper.startswith("$MJ,") or cmd_upper.startswith("G0 ")
+                    is_dwell_cmd = cmd_upper.startswith("$DWELL,") or cmd_upper == "G4" or cmd_upper.startswith("G4 ")
+                    is_optional_io_cmd = (
+                        cmd_upper.startswith("$IO,")
+                        or cmd_upper.startswith("M3")
+                        or cmd_upper.startswith("M5")
+                    )
+
+                    # Drain queued lookahead motion BEFORE executing a dwell, gripper IO, or homing barrier!
+                    if has_queued_motion and (is_dwell_cmd or is_optional_io_cmd or is_homing_cmd):
+                        ok_drain, drain_err = _drain_motion_queue(ack_timeout_sec)
+                        has_queued_motion = False
+                        if not ok_drain:
+                            aborted = True
+                            abort_reason = drain_err
+                            break
+
                     if progress_callback:
                         try:
                             progress_callback(idx, total, cmd_str, "sending")
                         except Exception:
                             pass
 
-                    # Local dwell handling for $DWELL,<ms> in case controller doesn't implement $DWELL natively
-                    if cmd_str.upper().startswith("$DWELL,"):
+                    # Local dwell handling for $DWELL,<ms>
+                    if cmd_upper.startswith("$DWELL,"):
                         try:
                             ms = max(0, int(cmd_str.split(",", 1)[1]))
                         except Exception:
@@ -295,20 +386,6 @@ class SerialManager:
                                 pass
                         continue
 
-                    cmd_upper = cmd_str.upper()
-                    is_homing_cmd = cmd_upper == "G28" or cmd_upper.startswith("G28 ")
-                    is_motion_cmd = (
-                        cmd_upper.startswith("$MJ,")
-                        or cmd_upper.startswith("G0 ")
-                        or cmd_upper.startswith("G4 ")
-                        or cmd_upper == "G4"
-                    )
-                    is_optional_io_cmd = (
-                        cmd_upper.startswith("$IO,")
-                        or cmd_upper.startswith("M3")
-                        or cmd_upper.startswith("M5")
-                    )
-
                     ack_event = threading.Event()
                     err_holder = {"msg": None}
 
@@ -318,7 +395,6 @@ class SerialManager:
                             err_holder["msg"] = text
                             ack_event.set()
                         elif is_homing_cmd:
-                            # STM32F103VET6 emits OK:HOME_J1..J6 per axis and OK:HOMED when all 6 finish
                             if text.upper().startswith("OK:HOMED"):
                                 ack_event.set()
                         elif ACK_PATTERN.match(text):
@@ -336,6 +412,7 @@ class SerialManager:
                         cmd_tmo = max(ack_timeout_sec, 120.0) if is_homing_cmd else ack_timeout_sec
                         deadline = time.monotonic() + cmd_tmo
                         got_ack = False
+                        last_s_poll = time.monotonic()
                         while time.monotonic() < deadline:
                             if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
                                 aborted = True
@@ -344,13 +421,17 @@ class SerialManager:
                             if ack_event.wait(timeout=0.05):
                                 got_ack = True
                                 break
+                            # Poll live 'S' telemetry at ~18 Hz whenever waiting on a full lookahead queue or blocking move!
+                            now_m = time.monotonic()
+                            if (now_m - last_s_poll) >= 0.055 and not is_homing_cmd:
+                                last_s_poll = now_m
+                                _poll_live_status_quiet()
 
                         if aborted:
                             self.log("WRN", f"Streaming aborted during command: {cmd_str}")
                             break
 
                         if err_holder["msg"]:
-                            # STM32F103VET6 FW v2.0 does not bind Gripper IO pins by default; don't crash program on optional IO
                             if is_optional_io_cmd and "UNKNOWN_CMD" in err_holder["msg"].upper():
                                 self.log("WRN", f"Firmware STM32F103VET6 chưa khai báo chân IO ({cmd_str}) — tiếp tục bước tiếp theo.")
                                 err_holder["msg"] = None
@@ -368,49 +449,13 @@ class SerialManager:
                     finally:
                         self._remove_rx_callback(on_rx)
 
-                    # CRITICAL FOR STM32F103VET6 (Protocol v2):
-                    # $MJ and G0 reply "OK" immediately when motion STARTS (non-blocking).
-                    # Poll M400 quietly until firmware replies "OK" (not "BUSY") so moves never overwrite each other!
-                    if is_motion_cmd and not aborted:
-                        m400_deadline = time.monotonic() + max(ack_timeout_sec, 60.0)
-                        while time.monotonic() < m400_deadline:
-                            if self._abort_stream_event.is_set() or not self.is_connected or self.estop_active:
-                                aborted = True
-                                abort_reason = "Đã dừng trong khi cánh tay đang di chuyển."
-                                break
-
-                            m400_evt = threading.Event()
-                            m400_state = {"reply": None, "err": None}
-
-                            def on_m400_rx(resp: str):
-                                t = resp.strip()
-                                tu = t.upper()
-                                if ERR_PATTERN.match(t):
-                                    m400_state["err"] = t
-                                    m400_evt.set()
-                                elif tu == "BUSY" or tu == "OK" or tu.startswith("OK:DWELL_DONE"):
-                                    m400_state["reply"] = tu
-                                    m400_evt.set()
-
-                            self._add_rx_callback(on_m400_rx)
-                            try:
-                                if not self.send_line("M400", quiet=True):
-                                    aborted = True
-                                    abort_reason = "Mất kết nối khi đồng bộ M400."
-                                    break
-                                m400_evt.wait(timeout=0.25)
-                            finally:
-                                self._remove_rx_callback(on_m400_rx)
-
-                            if m400_state["err"]:
-                                aborted = True
-                                abort_reason = f"Cảnh báo an toàn từ STM32F103VET6: {m400_state['err']}"
-                                break
-                            if m400_state["reply"] and m400_state["reply"] != "BUSY":
-                                break
-                            time.sleep(0.03)
-
-                        if aborted:
+                    if is_coord_move:
+                        has_queued_motion = True
+                    elif is_dwell_cmd and not aborted:
+                        ok_dw, dw_err = _drain_motion_queue(ack_timeout_sec)
+                        if not ok_dw:
+                            aborted = True
+                            abort_reason = dw_err
                             break
 
                     if progress_callback:
@@ -418,6 +463,13 @@ class SerialManager:
                             progress_callback(idx + 1, total, cmd_str, "acked")
                         except Exception:
                             pass
+
+                # Wait for all pipelined lookahead blocks to finish physically while streaming 18 Hz live 3D pose!
+                if has_queued_motion and not aborted:
+                    ok_fin, fin_err = _drain_motion_queue(ack_timeout_sec)
+                    if not ok_fin:
+                        aborted = True
+                        abort_reason = fin_err
             finally:
                 self.is_streaming = False
                 status = "aborted" if aborted else "completed"

@@ -382,6 +382,9 @@
                 </select>
               </div>
             </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;" title="Khi bật ($CFG,HLIM,1): nếu bất kỳ đèn LIM nào đang ĐỎ mà trục đó quay về hướng Home, mạch sẽ lập tức khóa FAULT/E-STOP. Hãy BỎ TÍCH khi đang test chiều động cơ mà chưa gắn đủ 6 cảm biến Limit!">
+              <input type="checkbox" id="cfg-hard-limits" checked> 🛡 Dừng khẩn khi chạm Limit cứng (Bỏ tích khi test motor chưa gắn đủ cảm biến)
+            </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;">
               <input type="checkbox" id="cfg-invert-limit-led"> Đảo màu đèn LIMIT trên App
             </label>
@@ -776,11 +779,12 @@
               <button id="btn-delete-trajectory" class="btn btn-danger" style="padding:3px 7px;" title="Xóa quỹ đạo">✕</button>
             </div>
 
-            <!-- 6 nút thêm lệnh nhanh (Bao gồm cả MoveC!) -->
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:4px;">
-              <button id="btn-add-movej" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(56,189,248,0.4);color:#7dd3fc;" title="Chuyển động khớp nhanh (đường cong tự nhiên)">+ MoveJ</button>
-              <button id="btn-add-movel" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Chuyển động đường thẳng TCP">+ MoveL</button>
-              <button id="btn-add-movec" class="btn" style="justify-content:center;padding:5px 4px;font-size:10.5px;border-color:rgba(192,132,252,0.45);color:#d8b4fe;" title="Chuyển động cung tròn qua điểm uốn Via">+ MoveC ⌒</button>
+            <!-- Các nút thêm lệnh nhanh (Bao gồm MoveJ, MoveL, MoveC & Điểm Home chuẩn MoveJ!) -->
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-bottom:4px;">
+              <button id="btn-add-movej" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(56,189,248,0.4);color:#7dd3fc;" title="Chuyển động khớp nhanh (đường cong tự nhiên, an toàn không kỳ dị)">+ MoveJ</button>
+              <button id="btn-add-movel" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Chuyển động đường thẳng TCP (chỉ dùng cho quãng ngắn làm việc, không dùng để về Home)">+ MoveL</button>
+              <button id="btn-add-movec" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(192,132,252,0.45);color:#d8b4fe;" title="Chuyển động cung tròn qua điểm uốn Via">+ MoveC ⌒</button>
+              <button id="btn-add-home-wp" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(251,191,36,0.45);color:#fde68a;" title="Thêm điểm Về Home [0°,0°,0°,0°,0°,0°] chuẩn MoveJ an toàn (không xoắn cổ tay)">⌂ + Home</button>
             </div>
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px;">
               <button id="btn-add-gripper-open" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">🔓 Mở kẹp</button>
