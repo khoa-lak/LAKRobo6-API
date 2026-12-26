@@ -25,6 +25,9 @@ class SerialUI {
     this.silentPollPending = false;
     this._jogTimer = null;
     this._lastJogSentAt = 0;
+    this._gripTimer = null;
+    this._lastGripSentAt = 0;
+    this.lastHwGripperMm = null;
     this.setupListeners();
     this.setupMotorSettingsUI();
     this.refreshPorts();
@@ -371,6 +374,10 @@ class SerialUI {
           ro.textContent = this.lastAppJoints.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
         }
       }
+      const gm = msg.match(/GRIP=([-+]?\d+(?:\.\d+)?)/);
+      if (gm) {
+        this.lastHwGripperMm = parseFloat(gm[1]);
+      }
     }
 
     // Parse sensor status lines: "POS: ... | SENS: S1=0 S2=1 ..."
@@ -434,18 +441,109 @@ class SerialUI {
   }
 
   async sendGripper(state, pin = 1) {
+    const cfg = this.getMotorSettings();
+    const maxMm = cfg.gripper_max_mm ?? 60;
+    const dwellMs = cfg.gripper_dwell_ms ?? 350;
+    const targetMm = (typeof state === 'number')
+      ? state
+      : (String(state).toUpperCase() === 'CLOSE' ? 0 : maxMm);
+    return this.sendGripperMm(targetMm, false, dwellMs);
+  }
+
+  async sendGripperMm(widthMm, throttled = false, dwellMs = 0) {
     if (!this.isConnected || this.estopActive) return false;
-    const cmd = (String(state).toUpperCase() === 'CLOSE') ? 'M3 S1000' : 'M5';
-    this.logMessage('TX', `${cmd} (Pin ${pin})`);
+    const maxMm = this.getMotorSettings().gripper_max_mm ?? 60;
+    const clamped = Math.max(0, Math.min(maxMm, parseFloat(widthMm) || 0));
+    const cmd = dwellMs > 0
+      ? `$GRIP,${clamped.toFixed(1)},${Math.round(dwellMs)}`
+      : `$GRIP,${clamped.toFixed(1)}`;
+
+    const dispatch = async () => {
+      this._lastGripSentAt = Date.now();
+      if (!throttled) this.logMessage('TX', `${cmd} (S3003 PE12)`);
+      try {
+        await fetch('/api/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: cmd })
+        });
+      } catch (e) {
+        if (!throttled) this.logMessage('ERR', 'Lỗi điều khiển tay gắp S3003: ' + e.message);
+      }
+    };
+
+    if (!throttled) {
+      if (this._gripTimer) {
+        clearTimeout(this._gripTimer);
+        this._gripTimer = null;
+      }
+      await dispatch();
+      return true;
+    }
+
+    const elapsed = Date.now() - this._lastGripSentAt;
+    if (elapsed >= 65) {
+      dispatch();
+    } else {
+      if (this._gripTimer) clearTimeout(this._gripTimer);
+      this._gripTimer = setTimeout(dispatch, 65 - elapsed);
+    }
+    return true;
+  }
+
+  async sendGripperPulseUs(pulseUs, throttled = false) {
+    if (!this.isConnected || this.estopActive) {
+      if (!throttled) {
+        window.app?.toast?.('⚠️ Hãy kết nối cổng COM tới STM32 trước khi dò xung Servo PE12!', 'warning');
+      }
+      return false;
+    }
+    const us = Math.max(400, Math.min(2600, Math.round(parseFloat(pulseUs) || 1500)));
+    const cmd = `$GRIP,US,${us}`;
+    const dispatch = async () => {
+      this._lastGripSentAt = Date.now();
+      if (!throttled) this.logMessage('TX', `${cmd} (Dò S3003 PE12)`);
+      try {
+        await fetch('/api/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: cmd })
+        });
+      } catch (e) {
+        if (!throttled) this.logMessage('ERR', 'Lỗi phát thử xung Servo: ' + e.message);
+      }
+    };
+    if (!throttled) {
+      if (this._gripTimer) { clearTimeout(this._gripTimer); this._gripTimer = null; }
+      await dispatch();
+      return true;
+    }
+    const elapsed = Date.now() - this._lastGripSentAt;
+    if (elapsed >= 55) {
+      dispatch();
+    } else {
+      if (this._gripTimer) clearTimeout(this._gripTimer);
+      this._gripTimer = setTimeout(dispatch, 55 - elapsed);
+    }
+    return true;
+  }
+
+  async releaseGripper() {
+    if (!this.isConnected) {
+      window.app?.toast?.('⚠️ Chưa kết nối USB STM32!', 'warning');
+      return false;
+    }
+    this.logMessage('TX', '$GRIP,OFF (Nhả xung PE12)');
     try {
       await fetch('/api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: cmd })
+        body: JSON.stringify({ command: '$GRIP,OFF' })
       });
+      window.app?.toast?.('⚡ Đã ngắt xung PWM chân PE12 — Servo S3003 ở trạng thái nghỉ', 'info', 2200);
       return true;
     } catch (e) {
-      this.logMessage('ERR', 'Lỗi điều khiển kẹp: ' + e.message);
+      this.logMessage('ERR', 'Lỗi ngắt xung Servo: ' + e.message);
       return false;
     }
   }
@@ -512,6 +610,12 @@ class SerialUI {
       en_active_level: 0,
       hard_limits_enabled: true,
       invert_limit_led: false,
+      gripper_max_mm: 60,
+      gripper_dwell_ms: 350,
+      gripper_close_us: 550,
+      gripper_open_us: 1550,
+      gripper_mid_us: 883,
+      gripper_linkage_mode: 0,
       ppr: [3200, 3200, 3200, 3200, 3200, 3200],
       gear: [6.4, 20.0, 18.1, 4.0, 4.0, 10.0],
       axis_speed: [2000, 2000, 2000, 2000, 2000, 2000],
@@ -584,6 +688,12 @@ class SerialUI {
     const elEnLvl = document.getElementById('cfg-en-active-level');
     const elHardLim = document.getElementById('cfg-hard-limits');
     const elInvLed = document.getElementById('cfg-invert-limit-led');
+    const elGripMaxMm = document.getElementById('cfg-grip-max-mm');
+    const elGripDwellMs = document.getElementById('cfg-grip-dwell-ms');
+    const elGripCloseUs = document.getElementById('cfg-grip-close-us');
+    const elGripOpenUs = document.getElementById('cfg-grip-open-us');
+    const elGripMidUs = document.getElementById('cfg-grip-mid-us');
+    const elGripMode = document.getElementById('cfg-grip-mode');
 
     if (elSpeed) elSpeed.value = cfg.speed;
     if (elMax) elMax.value = cfg.max_steps_sec;
@@ -596,6 +706,12 @@ class SerialUI {
     if (elEnLvl) elEnLvl.value = String(cfg.en_active_level);
     if (elHardLim) elHardLim.checked = cfg.hard_limits_enabled !== false;
     if (elInvLed) elInvLed.checked = !!cfg.invert_limit_led;
+    if (elGripMaxMm) elGripMaxMm.value = cfg.gripper_max_mm ?? 60;
+    if (elGripDwellMs) elGripDwellMs.value = cfg.gripper_dwell_ms ?? 350;
+    if (elGripCloseUs) elGripCloseUs.value = cfg.gripper_close_us ?? 550;
+    if (elGripOpenUs) elGripOpenUs.value = cfg.gripper_open_us ?? 1550;
+    if (elGripMidUs) elGripMidUs.value = cfg.gripper_mid_us ?? 883;
+    if (elGripMode) elGripMode.value = String(cfg.gripper_linkage_mode ?? 0);
 
     const applySettingsToUI = (data) => {
       if (!data) return;
@@ -610,6 +726,14 @@ class SerialUI {
       if (elEnLvl && data.en_active_level !== undefined) elEnLvl.value = String(data.en_active_level);
       if (elHardLim && data.hard_limits_enabled !== undefined) elHardLim.checked = !!data.hard_limits_enabled;
       if (elInvLed && data.invert_limit_led !== undefined) elInvLed.checked = !!data.invert_limit_led;
+      if (elGripMaxMm && data.gripper_max_mm !== undefined) elGripMaxMm.value = data.gripper_max_mm;
+      if (elGripDwellMs && data.gripper_dwell_ms !== undefined) elGripDwellMs.value = data.gripper_dwell_ms;
+      if (elGripCloseUs && data.gripper_close_us !== undefined) elGripCloseUs.value = data.gripper_close_us;
+      if (elGripOpenUs && data.gripper_open_us !== undefined) elGripOpenUs.value = data.gripper_open_us;
+      if (elGripMidUs && data.gripper_mid_us !== undefined) elGripMidUs.value = data.gripper_mid_us;
+      if (elGripMode && data.gripper_linkage_mode !== undefined) elGripMode.value = String(data.gripper_linkage_mode);
+      window.app?.syncGripperMaxRange?.(data.gripper_max_mm ?? 60);
+      window.app?.refreshGripperCalSummary?.();
       if (this.baudSelect && data.baudrate) this.baudSelect.value = String(data.baudrate);
       for (let i = 0; i < 6; i++) {
         const p = document.getElementById(`cfg-ppr-${i}`);
@@ -679,6 +803,12 @@ class SerialUI {
         en_active_level: parseInt(elEnLvl?.value ?? '0', 10) || 0,
         hard_limits_enabled: elHardLim ? !!elHardLim.checked : true,
         invert_limit_led: elInvLed ? !!elInvLed.checked : false,
+        gripper_max_mm: Math.max(5, Math.min(200, parseFloat(elGripMaxMm?.value ?? 60) || 60)),
+        gripper_dwell_ms: Math.max(0, Math.min(5000, parseInt(elGripDwellMs?.value ?? '350', 10) || 0)),
+        gripper_close_us: Math.max(400, Math.min(2600, parseInt(elGripCloseUs?.value ?? '550', 10) || 550)),
+        gripper_open_us: Math.max(400, Math.min(2600, parseInt(elGripOpenUs?.value ?? '1550', 10) || 1550)),
+        gripper_mid_us: Math.max(400, Math.min(2600, parseInt(elGripMidUs?.value ?? '883', 10) || 883)),
+        gripper_linkage_mode: Math.max(0, Math.min(3, parseInt(elGripMode?.value ?? '0', 10) || 0)),
         ppr: [0, 1, 2, 3, 4, 5].map(i => Math.max(200, parseFloat(document.getElementById(`cfg-ppr-${i}`)?.value ?? 3200) || 3200)),
         gear: [0, 1, 2, 3, 4, 5].map(i => Math.max(0.1, parseFloat(document.getElementById(`cfg-gear-${i}`)?.value ?? 1) || 1)),
         axis_speed: perAxisSpeeds,
@@ -691,8 +821,12 @@ class SerialUI {
         localStorage.setItem('lakrobo6_motor_settings', JSON.stringify(next));
       } catch (_) { }
       saveToBackend(next);
+      window.app?.syncGripperMaxRange?.(next.gripper_max_mm);
+      window.app?.refreshGripperCalSummary?.();
       return next;
     };
+    this._readMotorSettingsFromUI = readFromUI;
+    this._saveMotorSettingsToBackend = saveToBackend;
 
     const onSettingChanged = () => {
       const next = readFromUI();
@@ -707,12 +841,37 @@ class SerialUI {
       inputDebounceTimer = setTimeout(() => { readFromUI(); }, 250);
     };
 
-    [elSpeed, elMax, elAccel, elHomePct, elBackoffDeg, elBackoffMs, elHomeOrder, elLimitLvl, elEnLvl, elHardLim, this.baudSelect].forEach(el => {
+    [elSpeed, elMax, elAccel, elHomePct, elBackoffDeg, elBackoffMs, elHomeOrder, elLimitLvl, elEnLvl, elHardLim, elGripMaxMm, elGripDwellMs, elGripCloseUs, elGripOpenUs, elGripMidUs, elGripMode, this.baudSelect].forEach(el => {
       if (el) {
         el.addEventListener('change', onSettingChanged);
         el.addEventListener('input', onInputAutoSave);
       }
     });
+
+    const btnTestClose = document.getElementById('btn-test-grip-close');
+    if (btnTestClose) {
+      btnTestClose.onclick = () => {
+        const next = readFromUI();
+        window.app?.setGripperMm?.(0, false);
+        this.sendGripperPulseUs(next.gripper_close_us, false);
+      };
+    }
+    const btnTestMid = document.getElementById('btn-test-grip-mid');
+    if (btnTestMid) {
+      btnTestMid.onclick = () => {
+        const next = readFromUI();
+        window.app?.setGripperMm?.(next.gripper_max_mm * 0.5, false);
+        this.sendGripperPulseUs(next.gripper_mid_us, false);
+      };
+    }
+    const btnTestOpen = document.getElementById('btn-test-grip-open');
+    if (btnTestOpen) {
+      btnTestOpen.onclick = () => {
+        const next = readFromUI();
+        window.app?.setGripperMm?.(next.gripper_max_mm, false);
+        this.sendGripperPulseUs(next.gripper_open_us, false);
+      };
+    }
     for (let i = 0; i < 6; i++) {
       ['ppr', 'gear', 'spd', 'inv', 'inv-lim'].forEach(prefix => {
         const el = document.getElementById(`cfg-${prefix}-${i}`);
@@ -790,7 +949,8 @@ class SerialUI {
       `$CFG,HLIM,${cfg.hard_limits_enabled === false ? 0 : 1}`,
       `$CFG,ACCEL,${cfg.accel},${maxStepsClamped}`,
       `$CFG,HOME,${cfg.home_backoff_deg ?? 2.0},${cfg.home_backoff_ms ?? 4000},${cfg.home_speed_pct ?? 30}`,
-      `$CFG,HORDER,${cfg.home_order || '3,2,6,5,4,1'}`
+      `$CFG,HORDER,${cfg.home_order || '3,2,6,5,4,1'}`,
+      `$CFG,GRIP,${cfg.gripper_close_us ?? 550},${cfg.gripper_open_us ?? 1550},${cfg.gripper_max_mm ?? 60},${cfg.gripper_linkage_mode ?? 0},${cfg.gripper_mid_us ?? 883}`
     ];
     // Keep wide +-360 deg bounds on MCU so untouched/unhomed axes in single-axis G0 Jk=... are NEVER clamped into moving!
     // (Exact per-model DH limits are strictly enforced on the PC App sliders, IK, and /api/stream).

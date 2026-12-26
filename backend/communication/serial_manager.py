@@ -13,6 +13,7 @@ ACK_PATTERN = re.compile(r"^(ok|done)\b", re.IGNORECASE)
 ERR_PATTERN = re.compile(r"^(err|error|alarm)\b", re.IGNORECASE)
 POS_JOINT_RE = re.compile(r"J([1-6])\s*=\s*([-+]?\d+(?:\.\d+)?)")
 STATE_RE = re.compile(r"STATE=([A-Z_]+)")
+GRIP_RE = re.compile(r"GRIP=([-+]?\d+(?:\.\d+)?)")
 ESTOP_OR_FAULT_TOKENS = (
     "ESTOP_TRIGGERED",
     "ESTOP_ACTIVE",
@@ -230,9 +231,16 @@ class SerialManager:
                                     self.last_hw_joints = hw_q
                                     st_m = STATE_RE.search(line)
                                     st_str = st_m.group(1) if st_m else "IDLE"
+                                    gr_m = GRIP_RE.search(line)
+                                    grip_mm = float(gr_m.group(1)) if gr_m else None
                                     for tcb in list(self.telemetry_callbacks):
                                         try:
-                                            tcb(hw_q, st_str, line)
+                                            tcb(hw_q, st_str, line, grip_mm)
+                                        except TypeError:
+                                            try:
+                                                tcb(hw_q, st_str, line)
+                                            except Exception:
+                                                pass
                                         except Exception:
                                             pass
 
@@ -346,8 +354,10 @@ class SerialManager:
                     is_homing_cmd = cmd_upper == "G28" or cmd_upper.startswith("G28 ")
                     is_coord_move = cmd_upper.startswith("$MJ,") or cmd_upper.startswith("G0 ")
                     is_dwell_cmd = cmd_upper.startswith("$DWELL,") or cmd_upper == "G4" or cmd_upper.startswith("G4 ")
+                    is_grip_cmd = cmd_upper.startswith("$GRIP,") or cmd_upper.startswith("M280 ")
                     is_optional_io_cmd = (
-                        cmd_upper.startswith("$IO,")
+                        is_grip_cmd
+                        or cmd_upper.startswith("$IO,")
                         or cmd_upper.startswith("M3")
                         or cmd_upper.startswith("M5")
                     )
@@ -451,7 +461,8 @@ class SerialManager:
 
                     if is_coord_move:
                         has_queued_motion = True
-                    elif is_dwell_cmd and not aborted:
+                    elif (is_dwell_cmd or is_grip_cmd) and not aborted:
+                        # Wait for non-blocking dwell / S3003 servo settle time before starting next arm move!
                         ok_dw, dw_err = _drain_motion_queue(ack_timeout_sec)
                         if not ok_dw:
                             aborted = True

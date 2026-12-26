@@ -129,11 +129,20 @@ def export_to_gcode(
             prev_cart = p
             prev_ori = o
 
-        elif cmd_type in ("GRIPPER", "SETIO"):
+        elif cmd_type == "GRIPPER":
+            state = str(wp.get("state", "OPEN")).upper()
+            default_mm = 0.0 if state == "CLOSE" else 60.0
+            width_mm = max(0.0, min(300.0, float(wp.get("width_mm", default_mm) if wp.get("width_mm") is not None else default_mm)))
+            dwell_ms = max(0, int(wp.get("dwell_ms", 350) if wp.get("dwell_ms") is not None else 350))
+            lines.append(f"; Step {idx+1}: Servo S3003 Gripper PE12 ({state}: {width_mm:.1f} mm, wait {dwell_ms} ms){comment_suffix}")
+            lines.append(f"$GRIP,{width_mm:.1f},{dwell_ms}")
+
+        elif cmd_type == "SETIO":
             state = str(wp.get("state", "OPEN")).upper()
             pin = int(wp.get("pin", 1) or 1)
-            # Commented if STM32F103VET6 FW v2.0 has no gripper pin assigned, so file runs without ERR:UNKNOWN_CMD
-            lines.append(f"; Step {idx+1}: Gripper / IO {state} (Pin {pin}){comment_suffix}")
+            val = 1 if state == "CLOSE" or wp.get("value") == 1 else 0
+            lines.append(f"; Step {idx+1}: Digital IO (Pin {pin} = {val}){comment_suffix}")
+            lines.append(f"$IO,{pin},{val}")
 
         elif cmd_type == "WAIT":
             delay_ms = max(0, int(wp.get("delay_ms", 500) or 0))
@@ -232,7 +241,15 @@ def export_to_stm32_stream(
                 commands.append(f"$MJ,{q[0]:.2f},{q[1]:.2f},{q[2]:.2f},{q[3]:.2f},{q[4]:.2f},{q[5]:.2f},{speed:.0f}")
                 wp_indices.append(idx)
 
-        elif cmd_type in ("GRIPPER", "SETIO"):
+        elif cmd_type == "GRIPPER":
+            state = str(wp.get("state", "OPEN")).upper()
+            default_mm = 0.0 if state == "CLOSE" else 60.0
+            width_mm = max(0.0, min(300.0, float(wp.get("width_mm", default_mm) if wp.get("width_mm") is not None else default_mm)))
+            dwell_ms = max(0, int(wp.get("dwell_ms", 350) if wp.get("dwell_ms") is not None else 350))
+            commands.append(f"$GRIP,{width_mm:.1f},{dwell_ms}")
+            wp_indices.append(idx)
+
+        elif cmd_type == "SETIO":
             pin = int(wp.get("pin", 1) or 1)
             val = 1 if str(wp.get("state", "OPEN")).upper() == "CLOSE" or wp.get("value") == 1 else 0
             commands.append(f"$IO,{pin},{val}")

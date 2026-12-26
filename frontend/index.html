@@ -239,6 +239,62 @@
             </div>
           </div>
 
+          <!-- Tay Gắp Servo S3003 (Chân PE12 · Độ mở 0 - 60 mm) -->
+          <div class="section-card">
+            <div class="section-title collapsible-header">
+              <span>▼ Tay Gắp Servo S3003 (PE12)</span>
+              <span id="gripper-mm-badge" style="font-size:10.5px;font-family:var(--font-mono);color:#34d399;font-weight:700;">60.0 mm · Mở</span>
+            </div>
+            <div class="section-body">
+              <div style="display:flex;align-items:center;gap:5px;margin-bottom:6px;">
+                <button type="button" id="btn-grip-dec" class="btn" style="padding:3px 8px;font-weight:700;" title="Khép bớt 2 mm">−</button>
+                <input type="range" id="slider-gripper-mm" min="0" max="60" step="0.5" value="60" style="flex:1;accent-color:#10b981;">
+                <button type="button" id="btn-grip-inc" class="btn" style="padding:3px 8px;font-weight:700;" title="Mở thêm 2 mm">+</button>
+                <input type="number" id="input-gripper-mm" class="num-input" style="width:52px;" min="0" max="60" step="0.5" value="60">
+                <span style="font-size:10px;color:var(--text-dim);">mm</span>
+              </div>
+              <div style="display:grid;grid-template-columns:1.15fr 0.75fr 0.75fr 1.15fr;gap:4px;margin-bottom:5px;">
+                <button type="button" id="btn-grip-close-now" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;border-color:rgba(248,113,113,0.45);color:#fca5a5;">🔒 Đóng 0</button>
+                <button type="button" id="btn-grip-20" class="btn" style="justify-content:center;padding:4px 2px;font-size:10px;">20mm</button>
+                <button type="button" id="btn-grip-40" class="btn" style="justify-content:center;padding:4px 2px;font-size:10px;">40mm</button>
+                <button type="button" id="btn-grip-open-now" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;border-color:rgba(52,211,153,0.45);color:#6ee7b7;">🔓 Mở 60</button>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <label style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-muted);cursor:pointer;">
+                  <input type="checkbox" id="chk-show-3d-gripper" checked> Hiện hàm kẹp 3D
+                </label>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" id="btn-toggle-grip-cal" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;color:#38bdf8;border:1px solid rgba(56,189,248,0.35);" title="Mở thanh dò góc quay thực tế của Servo S3003 (0°–180°) để chốt chính xác điểm Đóng 0mm, Giữa 30mm và Mở 60mm cho cơ cấu 4 khâu">🎯 Dò mốc 4 khâu</button>
+                  <button type="button" id="btn-grip-release" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;color:#fbbf24;border:1px solid rgba(251,191,36,0.3);" title="Ngắt xung PWM chân PE12 ($GRIP,OFF) để servo S3003 nghỉ">⚡ Nhả</button>
+                </div>
+              </div>
+
+              <!-- Hộp Dò Trực Tiếp Góc Servo S3003 (500-2500 µs / 0-180°) & Chốt 3 Mốc Cơ Cấu 4 Khâu -->
+              <div id="grip-cal-drawer" style="display:none;margin-top:7px;padding:7px;border-radius:6px;background:rgba(56,189,248,0.07);border:1px dashed rgba(56,189,248,0.35);">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <span style="font-size:10px;font-weight:700;color:#38bdf8;">Dò Góc Thật S3003 (0°–180°):</span>
+                  <span id="grip-probe-readout" style="font-size:10px;font-family:var(--font-mono);color:#fde68a;font-weight:700;">90° · 1500 µs</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:4px;margin-bottom:6px;">
+                  <button type="button" id="btn-probe-dec" class="btn" style="padding:2px 7px;font-size:10px;" title="Giảm 25 µs (~2.2°)">−</button>
+                  <input type="range" id="slider-grip-probe-us" min="500" max="2500" step="10" value="1500" style="flex:1;accent-color:#38bdf8;">
+                  <button type="button" id="btn-probe-inc" class="btn" style="padding:2px 7px;font-size:10px;" title="Tăng 25 µs (~2.2°)">+</button>
+                </div>
+                <div style="font-size:9.5px;color:var(--text-dim);margin-bottom:5px;line-height:1.35;">
+                  Kéo thanh xanh ở trên để quay trực tiếp S3003 ngoài đời tới đúng vị trí cơ khí rồi bấm chốt mốc:
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:5px;">
+                  <button type="button" id="btn-set-grip-0" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(248,113,113,0.5);color:#fca5a5;" title="Lưu góc servo hiện tại làm mốc Đóng kín 0 mm">📌 Chốt 0mm</button>
+                  <button type="button" id="btn-set-grip-30" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(251,191,36,0.5);color:#fde68a;" title="Lưu góc servo hiện tại làm mốc mở 30 mm (bù phi tuyến cơ cấu 4 khâu chính xác 100%)">📌 Chốt 30mm</button>
+                  <button type="button" id="btn-set-grip-60" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(52,211,153,0.5);color:#6ee7b7;" title="Lưu góc servo hiện tại làm mốc Mở hết 60 mm">📌 Chốt 60mm</button>
+                </div>
+                <div id="grip-cal-summary" style="font-size:9.5px;font-family:var(--font-mono);color:#94a3b8;text-align:center;">
+                  0mm: 550µs · 30mm: 883µs · 60mm: 1550µs
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- MỚI: Chuẩn phần mềm điều khiển Robot - Jog Tịnh Tiến/Xoay theo Hệ Đế / Đầu Kẹp Tool / Bàn Gá User -->
           <div class="section-card">
             <div class="section-title collapsible-header">
@@ -344,6 +400,55 @@
               Tự động né vật cản khi bấm Chạy Mô Phỏng
             </label>
             <button id="btn-reset-avoid-settings" class="btn" style="width:100%;justify-content:center;">Khôi phục mặc định</button>
+          </div>
+
+          <div class="section-card">
+            <div class="section-title">
+              <span>Tay Gắp Servo S3003 (Chân PE12 · Cơ Cấu 4 Khâu)</span>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--text-dim);">Động học biến Xoay → Tịnh tiến</label>
+              <select id="cfg-grip-mode" class="num-input" style="width:100%;text-align:left;">
+                <option value="0" selected>4 khâu Tay quay ~90° (Bù lượng giác arcsin)</option>
+                <option value="1">4 khâu Tay quay ~90° (Bù lượng giác arccos)</option>
+                <option value="2">Đường cong 3 mốc thực tế (0mm – 30mm – 60mm)</option>
+                <option value="3">Tuyến tính (Bánh răng – Thanh răng)</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+              <div>
+                <label style="font-size:10px;color:var(--text-dim);">Độ mở tối đa (mm)</label>
+                <input type="number" id="cfg-grip-max-mm" class="num-input" style="width:100%;" min="5" max="200" step="1" value="60">
+              </div>
+              <div>
+                <label style="font-size:10px;color:var(--text-dim);">Chờ kẹp ổn định (ms)</label>
+                <input type="number" id="cfg-grip-dwell-ms" class="num-input" style="width:100%;" min="0" max="5000" step="50" value="350">
+              </div>
+              <div>
+                <label style="font-size:10px;color:var(--text-dim);">Xung Đóng 0mm (µs)</label>
+                <div style="display:flex;gap:4px;">
+                  <input type="number" id="cfg-grip-close-us" class="num-input" style="flex:1;width:100%;" min="400" max="2600" step="10" value="550">
+                  <button type="button" id="btn-test-grip-close" class="btn" style="padding:2px 6px;font-size:9.5px;" title="Phát thử xung Đóng ra chân PE12">Thử</button>
+                </div>
+              </div>
+              <div>
+                <label style="font-size:10px;color:var(--text-dim);">Xung Mở Max (µs)</label>
+                <div style="display:flex;gap:4px;">
+                  <input type="number" id="cfg-grip-open-us" class="num-input" style="flex:1;width:100%;" min="400" max="2600" step="10" value="1550">
+                  <button type="button" id="btn-test-grip-open" class="btn" style="padding:2px 6px;font-size:9.5px;" title="Phát thử xung Mở ra chân PE12">Thử</button>
+                </div>
+              </div>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--text-dim);">Xung Giữa 30mm (µs — dùng cho chế độ 3 mốc)</label>
+              <div style="display:flex;gap:4px;">
+                <input type="number" id="cfg-grip-mid-us" class="num-input" style="flex:1;width:100%;" min="400" max="2600" step="10" value="883">
+                <button type="button" id="btn-test-grip-mid" class="btn" style="padding:2px 8px;font-size:9.5px;" title="Phát thử xung Giữa 30mm ra chân PE12">Thử 30mm</button>
+              </div>
+            </div>
+            <div style="font-size:10px;color:var(--text-dim);line-height:1.4;">
+              💡 Mẹo nhanh nhất: Ở <b>Tab 2. Điều Khiển</b>, bấm nút <b>🎯 Dò mốc 4 khâu</b> để kéo trực tiếp góc S3003 (`0°–180°`) và bấm chốt `0mm`, `30mm`, `60mm` ngay trên tay thật!
+            </div>
           </div>
 
           <div class="section-card">
@@ -786,10 +891,11 @@
               <button id="btn-add-movec" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(192,132,252,0.45);color:#d8b4fe;" title="Chuyển động cung tròn qua điểm uốn Via">+ MoveC ⌒</button>
               <button id="btn-add-home-wp" class="btn" style="justify-content:center;padding:5px 3px;font-size:10.5px;border-color:rgba(251,191,36,0.45);color:#fde68a;" title="Thêm điểm Về Home [0°,0°,0°,0°,0°,0°] chuẩn MoveJ an toàn (không xoắn cổ tay)">⌂ + Home</button>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px;">
-              <button id="btn-add-gripper-open" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">🔓 Mở kẹp</button>
-              <button id="btn-add-gripper-close" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">🔒 Đóng kẹp</button>
-              <button id="btn-add-wait" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">⏱ Chờ (Dwell)</button>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1.15fr 0.85fr;gap:4px;margin-bottom:8px;">
+              <button id="btn-add-gripper-open" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;" title="Thêm lệnh Mở kẹp hết cỡ (60mm)">🔓 Mở kẹp</button>
+              <button id="btn-add-gripper-close" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;" title="Thêm lệnh Đóng kẹp (0mm)">🔒 Đóng kẹp</button>
+              <button id="btn-add-gripper-custom" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;border-color:rgba(52,211,153,0.4);color:#6ee7b7;" title="Ghi nhận đúng độ mở (0–60mm) đang kéo ở thanh Tay Gắp S3003 bên trái">🤏 Kẹp theo cữ</button>
+              <button id="btn-add-wait" class="btn" style="justify-content:center;padding:4px 3px;font-size:10px;">⏱ Chờ</button>
             </div>
 
             <div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;display:flex;justify-content:space-between;">

@@ -451,14 +451,17 @@ def on_serial_rx(line: str):
         )
 
 
-def on_serial_telemetry(hw_joints: list[float], state: str, raw_line: str):
+def on_serial_telemetry(hw_joints: list[float], state: str, raw_line: str, gripper_mm: float | None = None):
     if server_loop and server_loop.is_running():
+        payload = {
+            "type": "hw_live_pose",
+            "hw_joints": hw_joints,
+            "state": state,
+        }
+        if gripper_mm is not None:
+            payload["gripper_mm"] = gripper_mm
         asyncio.run_coroutine_threadsafe(
-            broadcast_ws({
-                "type": "hw_live_pose",
-                "hw_joints": hw_joints,
-                "state": state,
-            }),
+            broadcast_ws(payload),
             server_loop
         )
 

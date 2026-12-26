@@ -22,6 +22,7 @@ class AppController {
     this.zenMode = false;
     this.cartStepMm = 10;
     this.cartStepDeg = 5;
+    this.currentGripperMm = 60.0;
     this.selectedTargetType = null; // 'robot_link' | 'workcell' | null
     this.selectedPartIndex = -1;
     this.inspFrameMode = 'ref'; // 'ref' (0,0,0) | 'parent' (Theo J trước)
@@ -57,6 +58,7 @@ class AppController {
     this.setupResizablePanels();
     this.setupCollapsibleCards();
     this.setupFKSliders();
+    this.setupGripperControls();
     this.setupIKInputs();
     this.setupDHEditorControls();
     this.setupTCPControls();
@@ -1984,6 +1986,185 @@ class AppController {
 
   handleFKResult(result) { }
 
+  syncGripperMaxRange(maxMm) {
+    const cap = Math.max(5, parseFloat(maxMm) || 60);
+    const sl = document.getElementById('slider-gripper-mm');
+    const inp = document.getElementById('input-gripper-mm');
+    const btnOpen = document.getElementById('btn-grip-open-now');
+    if (sl) sl.max = String(cap);
+    if (inp) inp.max = String(cap);
+    if (btnOpen) btnOpen.innerText = `🔓 Mở ${Math.round(cap)}`;
+    if (this.currentGripperMm > cap) {
+      this.setGripperMm(cap, false);
+    } else {
+      this.robot?.setGripperOpeningMm?.(this.currentGripperMm, cap);
+    }
+  }
+
+  setGripperMm(mm, sendToHw = false, throttled = true) {
+    const maxMm = this.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+    const clamped = Math.max(0, Math.min(maxMm, Number((parseFloat(mm) || 0).toFixed(1))));
+    this.currentGripperMm = clamped;
+    this.robot?.setGripperOpeningMm?.(clamped, maxMm);
+
+    const sl = document.getElementById('slider-gripper-mm');
+    const inp = document.getElementById('input-gripper-mm');
+    const badge = document.getElementById('gripper-mm-badge');
+    if (sl) sl.value = String(clamped);
+    if (inp) inp.value = String(clamped);
+    if (badge) {
+      const stateLbl = clamped <= 0.1 ? 'Đóng' : (clamped >= maxMm - 0.1 ? 'Mở' : 'Kẹp cữ');
+      badge.textContent = `${clamped.toFixed(1)} mm · ${stateLbl}`;
+      badge.style.color = clamped <= 0.1 ? '#f87171' : (clamped >= maxMm - 0.1 ? '#34d399' : '#fbbf24');
+    }
+
+    if (sendToHw) {
+      if (this.isLiveModeActive()) {
+        this.serialUI?.sendGripperMm?.(clamped, throttled, 0);
+      } else if (!throttled && this.serialUI?.isConnected) {
+        this.toast('🔒 Đang ở chế độ Mô Phỏng — bấm nút "🤖 Thực Tế" góc trên trái (hoặc mở 🎯 Dò mốc 4 khâu) để quay Servo S3003 thật!', 'warning', 3000);
+      }
+    }
+  }
+
+  refreshGripperCalSummary() {
+    const sum = document.getElementById('grip-cal-summary');
+    if (!sum || !this.serialUI) return;
+    const cfg = this.serialUI.getMotorSettings();
+    const maxMm = cfg.gripper_max_mm ?? 60;
+    const midMm = Math.round(maxMm * 0.5);
+    const modeNames = ['4-khâu arcsin', '4-khâu arccos', '3-mốc chuẩn', 'Tuyến tính'];
+    const mLbl = modeNames[cfg.gripper_linkage_mode ?? 0] || modeNames[0];
+    sum.textContent = `0mm:${cfg.gripper_close_us ?? 550}µs · ${midMm}mm:${cfg.gripper_mid_us ?? 883}µs · ${maxMm}mm:${cfg.gripper_open_us ?? 1550}µs [${mLbl}]`;
+  }
+
+  setupGripperControls() {
+    const sl = document.getElementById('slider-gripper-mm');
+    const inp = document.getElementById('input-gripper-mm');
+    const btnDec = document.getElementById('btn-grip-dec');
+    const btnInc = document.getElementById('btn-grip-inc');
+    const btnClose = document.getElementById('btn-grip-close-now');
+    const btn20 = document.getElementById('btn-grip-20');
+    const btn40 = document.getElementById('btn-grip-40');
+    const btnOpen = document.getElementById('btn-grip-open-now');
+    const btnRel = document.getElementById('btn-grip-release');
+    const chk3d = document.getElementById('chk-show-3d-gripper');
+
+    const maxMm = () => (this.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60);
+    this.syncGripperMaxRange(maxMm());
+    this.setGripperMm(maxMm(), false);
+
+    if (sl) {
+      sl.addEventListener('input', (e) => this.setGripperMm(e.target.value, true, true));
+      sl.addEventListener('change', (e) => this.setGripperMm(e.target.value, true, false));
+    }
+    if (inp) {
+      inp.addEventListener('change', (e) => this.setGripperMm(e.target.value, true, false));
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.setGripperMm(inp.value, true, false);
+        }
+      });
+    }
+    if (btnDec) btnDec.onclick = () => this.setGripperMm(this.currentGripperMm - 2, true, false);
+    if (btnInc) btnInc.onclick = () => this.setGripperMm(this.currentGripperMm + 2, true, false);
+    if (btnClose) btnClose.onclick = () => this.setGripperMm(0, true, false);
+    if (btn20) btn20.onclick = () => this.setGripperMm(Math.min(20, maxMm()), true, false);
+    if (btn40) btn40.onclick = () => this.setGripperMm(Math.min(40, maxMm()), true, false);
+    if (btnOpen) btnOpen.onclick = () => this.setGripperMm(maxMm(), true, false);
+    if (btnRel) btnRel.onclick = () => this.serialUI?.releaseGripper?.();
+    if (chk3d) {
+      chk3d.addEventListener('change', () => {
+        this.robot?.setTcpGripperVisualVisible?.(chk3d.checked);
+      });
+    }
+
+    // Live 0-180 deg (500-2500 us) Servo S3003 Angle Finder & 3-Point 4-Bar Linkage Calibration
+    const btnToggleCal = document.getElementById('btn-toggle-grip-cal');
+    const calDrawer = document.getElementById('grip-cal-drawer');
+    const slProbe = document.getElementById('slider-grip-probe-us');
+    const lblProbe = document.getElementById('grip-probe-readout');
+    const btnPDec = document.getElementById('btn-probe-dec');
+    const btnPInc = document.getElementById('btn-probe-inc');
+    const btnSet0 = document.getElementById('btn-set-grip-0');
+    const btnSet30 = document.getElementById('btn-set-grip-30');
+    const btnSet60 = document.getElementById('btn-set-grip-60');
+
+    const setProbeUs = (rawUs, sendLive = true, throttled = true) => {
+      const us = Math.max(400, Math.min(2600, Math.round(parseFloat(rawUs) || 1500)));
+      const deg = Math.max(0, Math.min(180, Math.round(((us - 500) / 2000) * 180)));
+      if (slProbe) slProbe.value = String(us);
+      if (lblProbe) lblProbe.textContent = `~${deg}° · ${us} µs`;
+      if (sendLive) {
+        this.serialUI?.sendGripperPulseUs?.(us, throttled);
+      }
+      return us;
+    };
+
+    if (btnToggleCal && calDrawer) {
+      btnToggleCal.onclick = () => {
+        const show = calDrawer.style.display === 'none';
+        calDrawer.style.display = show ? 'block' : 'none';
+        this.refreshGripperCalSummary();
+      };
+    }
+    if (slProbe) {
+      slProbe.addEventListener('input', (e) => setProbeUs(e.target.value, true, true));
+      slProbe.addEventListener('change', (e) => setProbeUs(e.target.value, true, false));
+    }
+    if (btnPDec) btnPDec.onclick = () => setProbeUs((parseInt(slProbe?.value || '1500', 10) || 1500) - 25, true, false);
+    if (btnPInc) btnPInc.onclick = () => setProbeUs((parseInt(slProbe?.value || '1500', 10) || 1500) + 25, true, false);
+
+    const commitCalibrationPoint = async (which) => {
+      const us = parseInt(slProbe?.value || '1500', 10) || 1500;
+      const elClose = document.getElementById('cfg-grip-close-us');
+      const elMid = document.getElementById('cfg-grip-mid-us');
+      const elOpen = document.getElementById('cfg-grip-open-us');
+      const elMode = document.getElementById('cfg-grip-mode');
+      const mMax = maxMm();
+
+      if (which === 'close') {
+        if (elClose) elClose.value = String(us);
+        // Auto-recompute 4-bar arcsin(0.5) = 1/3 throw midpoint if user hasn't switched to 3-point custom yet
+        if (elMode && elMode.value === '0' && elOpen && elMid) {
+          const openVal = parseInt(elOpen.value || '1550', 10) || 1550;
+          elMid.value = String(Math.round(us + (openVal - us) / 3.0));
+        }
+        this.setGripperMm(0, false);
+      } else if (which === 'open') {
+        if (elOpen) elOpen.value = String(us);
+        if (elMode && elMode.value === '0' && elClose && elMid) {
+          const closeVal = parseInt(elClose.value || '550', 10) || 550;
+          elMid.value = String(Math.round(closeVal + (us - closeVal) / 3.0));
+        }
+        this.setGripperMm(mMax, false);
+      } else if (which === 'mid') {
+        if (elMid) elMid.value = String(us);
+        if (elMode) elMode.value = '2'; // Switch automatically to exact 3-point PCHIP calibration!
+        this.setGripperMm(mMax * 0.5, false);
+      }
+
+      if (this.serialUI?._readMotorSettingsFromUI) {
+        const next = this.serialUI._readMotorSettingsFromUI();
+        if (this.serialUI._saveMotorSettingsToBackend) {
+          await this.serialUI._saveMotorSettingsToBackend(next);
+        }
+        if (this.serialUI.isConnected) {
+          await this.serialUI.pushSettingsToSTM32(next, true, true);
+        }
+      }
+      this.refreshGripperCalSummary();
+      const labelMap = { close: 'Đóng kín (0 mm)', mid: `Giữa (${Math.round(mMax * 0.5)} mm - Bù 4 khâu 3 mốc)`, open: `Mở hết (${mMax} mm)` };
+      this.toast(`✅ Đã chốt mốc ${labelMap[which]} = ${us} µs & lưu vào Flash STM32!`, 'success', 2800);
+    };
+
+    if (btnSet0) btnSet0.onclick = () => commitCalibrationPoint('close');
+    if (btnSet30) btnSet30.onclick = () => commitCalibrationPoint('mid');
+    if (btnSet60) btnSet60.onclick = () => commitCalibrationPoint('open');
+    this.refreshGripperCalSummary();
+  }
+
   handleHardwareLivePose(msg) {
     const hwQ = msg?.hw_joints;
     if (!Array.isArray(hwQ) || hwQ.length < 6) return;
@@ -2004,6 +2185,9 @@ class AppController {
         badge.textContent = msg.state;
         badge.style.color = (msg.state === 'MOVING' || msg.state === 'HOMING') ? '#fbbf24' : '#4ade80';
       }
+    }
+    if (typeof msg.gripper_mm === 'number' && this.trajectoryManager?.isHardwareStreaming) {
+      this.setGripperMm(msg.gripper_mm, false);
     }
 
     // Smoothly animate the 3D robot arm at 60 FPS during real hardware trajectory streaming (or homing)!

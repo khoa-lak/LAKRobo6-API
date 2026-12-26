@@ -29,6 +29,13 @@ class TrajectoryManager {
 
     document.getElementById('btn-add-gripper-open').onclick = () => this.addGripperWaypoint('OPEN');
     document.getElementById('btn-add-gripper-close').onclick = () => this.addGripperWaypoint('CLOSE');
+    const btnAddGripCustom = document.getElementById('btn-add-gripper-custom');
+    if (btnAddGripCustom) {
+      btnAddGripCustom.onclick = () => {
+        const curMm = window.app?.currentGripperMm ?? 30;
+        this.addGripperWaypoint('CUSTOM', -1, curMm);
+      };
+    }
     document.getElementById('btn-add-wait').onclick = () => this.addWaitWaypoint(500);
 
     const btnGuide = document.getElementById('btn-motion-guide');
@@ -278,12 +285,23 @@ class TrajectoryManager {
     window.app?.toast?.('⌂ Đã thêm điểm Về Home [0°, 0°, 0°, 0°, 0°, 0°] chuẩn MoveJ an toàn!', 'success', 2800);
   }
 
-  addGripperWaypoint(state, insertAfterIdx = -1) {
+  addGripperWaypoint(state, insertAfterIdx = -1, customMm = null) {
+    const cfg = window.serialUI?.getMotorSettings?.() || {};
+    const maxMm = cfg.gripper_max_mm ?? 60;
+    const dwellMs = cfg.gripper_dwell_ms ?? 350;
+    const st = String(state || 'OPEN').toUpperCase();
+    const widthMm = (customMm !== null && !isNaN(parseFloat(customMm)))
+      ? Math.max(0, Math.min(maxMm, Number(parseFloat(customMm).toFixed(1))))
+      : (st === 'CLOSE' ? 0 : maxMm);
+    const normState = widthMm <= 0.1 ? 'CLOSE' : (widthMm >= maxMm - 0.1 ? 'OPEN' : 'CUSTOM');
+
     const wp = {
       id: Date.now() + Math.floor(Math.random() * 1000),
       type: 'Gripper',
-      state: state,
-      pin: 1,
+      state: normState,
+      width_mm: widthMm,
+      dwell_ms: dwellMs,
+      pin: 'PE12',
       comment: ''
     };
     if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
@@ -292,6 +310,7 @@ class TrajectoryManager {
       this.waypoints.push(wp);
     }
     this.updateListUI();
+    window.app?.toast?.(`🤏 Đã thêm lệnh Tay gắp S3003 (PE12): mở ${widthMm.toFixed(1)} mm`, 'success', 2200);
   }
 
   addWaitWaypoint(ms, insertAfterIdx = -1) {
@@ -743,7 +762,12 @@ class TrajectoryManager {
         infoText = `⌒ Via(${v.x},${v.y},${v.z}) → Đích(${wp.cartesian?.x ?? 0},${wp.cartesian?.z ?? 0})`;
       } else if (tUpper === 'GRIPPER') {
         badgeClass = 'type-gripper';
-        infoText = `Kẹp ${wp.state === 'OPEN' ? 'MỞ' : 'ĐÓNG'} (Pin ${wp.pin || 1})`;
+        const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+        const wMm = (wp.width_mm !== undefined && wp.width_mm !== null)
+          ? Number(wp.width_mm)
+          : (wp.state === 'CLOSE' ? 0 : maxMm);
+        const stTxt = wMm <= 0.1 ? 'ĐÓNG' : (wMm >= maxMm - 0.1 ? 'MỞ' : 'KẸP CỮ');
+        infoText = `S3003 PE12: ${stTxt} ${wMm.toFixed(1)}mm (${wp.dwell_ms ?? 350}ms)`;
       } else if (tUpper === 'WAIT') {
         badgeClass = 'type-gripper';
         infoText = `Chờ ${wp.delay_ms ?? 500} ms`;
@@ -892,30 +916,59 @@ class TrajectoryManager {
             });
           });
         } else if (tUpper === 'GRIPPER') {
+          const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+          const curW = (wp.width_mm !== undefined && wp.width_mm !== null)
+            ? Number(wp.width_mm)
+            : (wp.state === 'CLOSE' ? 0 : maxMm);
+          const curDwell = wp.dwell_ms ?? 350;
           drawer.innerHTML = `
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <div style="display:grid;grid-template-columns:1.1fr 0.9fr 0.9fr;gap:5px;">
               <div>
-                <label style="color:var(--text-dim);font-size:9.5px;">Trạng thái Kẹp</label>
+                <label style="color:var(--text-dim);font-size:9.5px;">Chế độ Tay gắp PE12</label>
                 <select class="num-input edit-grip-state" style="width:100%;text-align:left;">
-                  <option value="OPEN" ${wp.state === 'OPEN' ? 'selected' : ''}>MỞ KẸP (OPEN)</option>
-                  <option value="CLOSE" ${wp.state === 'CLOSE' ? 'selected' : ''}>ĐÓNG KẸP (CLOSE)</option>
+                  <option value="OPEN" ${curW >= maxMm - 0.1 ? 'selected' : ''}>MỞ HẾT (${maxMm}mm)</option>
+                  <option value="CLOSE" ${curW <= 0.1 ? 'selected' : ''}>ĐÓNG KÍN (0mm)</option>
+                  <option value="CUSTOM" ${(curW > 0.1 && curW < maxMm - 0.1) ? 'selected' : ''}>KẸP CỮ (mm)</option>
                 </select>
               </div>
               <div>
-                <label style="color:var(--text-dim);font-size:9.5px;">Chân IO (Pin)</label>
-                <input type="number" class="num-input edit-grip-pin" style="width:100%;" min="1" max="16" value="${wp.pin || 1}">
+                <label style="color:var(--text-dim);font-size:9.5px;">Độ mở (0–${maxMm}mm)</label>
+                <input type="number" class="num-input edit-grip-mm" style="width:100%;" min="0" max="${maxMm}" step="0.5" value="${curW}">
+              </div>
+              <div>
+                <label style="color:var(--text-dim);font-size:9.5px;">Chờ kẹp (ms)</label>
+                <input type="number" class="num-input edit-grip-dwell" style="width:100%;" min="0" max="5000" step="50" value="${curDwell}">
               </div>
             </div>
-            <div style="display:flex;justify-content:flex-end;">
+            <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
+              <input type="range" class="edit-grip-slider" min="0" max="${maxMm}" step="0.5" value="${curW}" style="flex:1;accent-color:#10b981;">
               <button type="button" class="btn btn-primary btn-done-edit" style="padding:3px 8px;font-size:9.5px;">Xong</button>
             </div>
           `;
-          drawer.querySelector('.edit-grip-state')?.addEventListener('change', (e) => {
-            wp.state = e.target.value;
+          const applyGripWidth = (valMm) => {
+            const w = Math.max(0, Math.min(maxMm, Number((parseFloat(valMm) || 0).toFixed(1))));
+            wp.width_mm = w;
+            wp.state = w <= 0.1 ? 'CLOSE' : (w >= maxMm - 0.1 ? 'OPEN' : 'CUSTOM');
+            wp.pin = 'PE12';
+            window.app?.setGripperMm?.(w, false);
             this.updateListUI();
+          };
+          drawer.querySelector('.edit-grip-state')?.addEventListener('change', (e) => {
+            const v = e.target.value;
+            if (v === 'CLOSE') applyGripWidth(0);
+            else if (v === 'OPEN') applyGripWidth(maxMm);
+            else applyGripWidth(curW > 0 && curW < maxMm ? curW : Math.round(maxMm * 0.4));
           });
-          drawer.querySelector('.edit-grip-pin')?.addEventListener('change', (e) => {
-            wp.pin = Math.max(1, parseInt(e.target.value, 10) || 1);
+          drawer.querySelector('.edit-grip-mm')?.addEventListener('change', (e) => applyGripWidth(e.target.value));
+          drawer.querySelector('.edit-grip-slider')?.addEventListener('input', (e) => {
+            const w = parseFloat(e.target.value) || 0;
+            const numEl = drawer.querySelector('.edit-grip-mm');
+            if (numEl) numEl.value = w;
+            window.app?.setGripperMm?.(w, false);
+          });
+          drawer.querySelector('.edit-grip-slider')?.addEventListener('change', (e) => applyGripWidth(e.target.value));
+          drawer.querySelector('.edit-grip-dwell')?.addEventListener('change', (e) => {
+            wp.dwell_ms = Math.max(0, parseInt(e.target.value, 10) || 0);
             this.updateListUI();
           });
         } else if (tUpper === 'WAIT') {
@@ -1151,8 +1204,24 @@ class TrajectoryManager {
           await this.animateInterpolation(this.robot.joints, wp.joints);
         }
       } else if (wp.type === 'Gripper') {
-        window.serialUI?.logMessage?.('SYS', `[SIM] Gripper ${wp.state === 'CLOSE' ? 'CLOSE' : 'OPEN'} (Pin ${wp.pin || 1})`);
-        await new Promise(r => setTimeout(r, 240));
+        const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+        const targetMm = (wp.width_mm !== undefined && wp.width_mm !== null)
+          ? Number(wp.width_mm)
+          : (wp.state === 'CLOSE' ? 0 : maxMm);
+        const durMs = Math.min(700, Math.max(220, wp.dwell_ms ?? 350));
+        window.serialUI?.logMessage?.('SYS', `[SIM] Servo S3003 PE12 -> ${targetMm.toFixed(1)} mm (${durMs} ms)`);
+        const startMm = window.app?.currentGripperMm ?? maxMm;
+        await new Promise((resolve) => {
+          const t0 = performance.now();
+          const tick = () => {
+            if (!this.isPlaying) { resolve(); return; }
+            const u = Math.min(1.0, (performance.now() - t0) / durMs);
+            window.app?.setGripperMm?.(startMm + u * (targetMm - startMm), false);
+            if (u >= 1.0) resolve();
+            else requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
       } else if (wp.type === 'Wait') {
         const ms = Math.max(0, wp.delay_ms || 0);
         await new Promise(r => setTimeout(r, Math.min(ms, 600)));

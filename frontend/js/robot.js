@@ -20,6 +20,11 @@ class RobotModel {
     this.robotType = 'articulated_6dof';
     this.appToHwSign = [-1, 1, -1, 1, -1, 1];
     this.tcpOffset = { x: 0, y: 0, z: 65, roll: 0, pitch: 0, yaw: 0 };
+    this.gripperOpeningMm = 60.0;
+    this.gripperMaxMm = 60.0;
+    this.showTcpGripperVisual = true;
+    this.defaultToolJawGroups = [];
+    this.tcpGripperJaws = [];
     this.selectedLinkIndex = -1;
     this.showDHJointFrames = false;
 
@@ -217,6 +222,9 @@ class RobotModel {
     this.tcpAxes.visible = false; // Only shown in Control tab when no Part is selected
     this.tcpTarget.add(this.tcpAxes);
 
+    this.tcpGripperVisual = this.createTcpGripperVisual();
+    this.tcpTarget.add(this.tcpGripperVisual);
+
     this.toolMesh = this.createDefaultToolMesh();
     this.toolMesh.position.y = 12; // Mounted flush on top of J6 flange face (not floating at TCP tip!)
     this.flangeNode.add(this.toolMesh);
@@ -225,6 +233,7 @@ class RobotModel {
     this.applyDHGeometry();
     this.applyLinkOffsets();
     this.updateTCPTransform();
+    this.setGripperOpeningMm(this.gripperOpeningMm, this.gripperMaxMm);
     this.setJointAngles(this.joints);
   }
 
@@ -1430,17 +1439,105 @@ class RobotModel {
     led.position.set(0, 22, 13.5);
     group.add(led);
 
+    this.defaultToolJawGroups = [];
     for (const sgn of [-1, 1]) {
+      const jawHolder = new THREE.Group();
       const jaw = new THREE.Mesh(new THREE.BoxGeometry(6, 30, 12), this.matMetalRing);
-      jaw.position.set(sgn * 14, 49, 0);
+      jaw.position.set(sgn * 4.25, 49, 0);
       jaw.castShadow = true;
-      group.add(jaw);
+      jawHolder.add(jaw);
 
       const pad = new THREE.Mesh(new THREE.BoxGeometry(2.5, 18, 12.5), this.matJointDark);
-      pad.position.set(sgn * 10.5, 55, 0);
-      group.add(pad);
+      pad.position.set(sgn * 1.25, 55, 0);
+      jawHolder.add(pad);
+
+      jawHolder.position.x = sgn * 15;
+      group.add(jawHolder);
+      this.defaultToolJawGroups.push({ holder: jawHolder, sgn });
     }
     return group;
+  }
+
+  createTcpGripperVisual() {
+    const group = new THREE.Group();
+    group.name = 'TCP_S3003_Gripper_Visual';
+
+    const railMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.55 });
+    const jawMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.35, metalness: 0.35 });
+    const padMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.7, metalness: 0.1 });
+
+    // Guide rail behind TCP pinch center
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 74), railMat);
+    rail.position.set(-28, 0, 0);
+    group.add(rail);
+    this._tcpGripperRail = rail;
+
+    this.tcpGripperJaws = [];
+    for (const sgn of [-1, 1]) {
+      const fingerGroup = new THREE.Group();
+      // Finger bar extending forward from rail (-24..+8 mm) with inner gripping face at local z = 0
+      const finger = new THREE.Mesh(new THREE.BoxGeometry(32, 9, 5), jawMat);
+      finger.position.set(-8, 0, sgn * 3.5);
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(16, 11, 2), padMat);
+      pad.position.set(-2, 0, sgn * 1.0);
+      fingerGroup.add(finger, pad);
+      group.add(fingerGroup);
+      this.tcpGripperJaws.push({ holder: fingerGroup, sgn });
+    }
+
+    group.traverse((c) => { c.userData.ignoreMeasure = true; });
+    return group;
+  }
+
+  setTcpGripperVisualVisible(visible) {
+    this.showTcpGripperVisual = !!visible;
+    this._syncTcpGripperLayout();
+  }
+
+  _syncTcpGripperLayout() {
+    if (!this.tcpGripperVisual) return;
+    // Show TCP jaw visual whenever user enables it AND default procedural toolMesh is hidden (custom STL model)
+    const defaultToolShown = !!(this.toolMesh && this.toolMesh.visible);
+    this.tcpGripperVisual.visible = this.showTcpGripperVisual && !defaultToolShown;
+
+    // Align gripper approach axis with dominant TCP offset vector from J6 flange
+    const ox = this.tcpOffset?.x || 0;
+    const oy = this.tcpOffset?.y || 0;
+    const oz = this.tcpOffset?.z || 0;
+    if (Math.abs(oz) > Math.abs(ox) && Math.abs(oz) >= Math.abs(oy)) {
+      // Approach along +Y_three (Robotics +Z): rotate local +X to +Y_three
+      this.tcpGripperVisual.rotation.set(0, 0, Math.PI / 2);
+    } else if (Math.abs(oy) > Math.abs(ox)) {
+      // Approach along -Z_three (Robotics +Y)
+      const s = oy >= 0 ? 1 : -1;
+      this.tcpGripperVisual.rotation.set(0, s * (Math.PI / 2), 0);
+    } else {
+      // Approach along +X (matches LAKRobo6 default tcp_offset.x = +61.5 mm)
+      this.tcpGripperVisual.rotation.set(0, ox >= 0 ? 0 : Math.PI, 0);
+    }
+  }
+
+  setGripperOpeningMm(widthMm, maxMm = 60) {
+    const cap = Math.max(5, parseFloat(maxMm) || 60);
+    const w = Math.max(0, Math.min(cap, parseFloat(widthMm) ?? cap));
+    this.gripperMaxMm = cap;
+    this.gripperOpeningMm = w;
+    const halfGap = w * 0.5;
+
+    if (Array.isArray(this.defaultToolJawGroups)) {
+      this.defaultToolJawGroups.forEach(({ holder, sgn }) => {
+        if (holder) holder.position.x = sgn * halfGap;
+      });
+    }
+    if (Array.isArray(this.tcpGripperJaws)) {
+      if (this._tcpGripperRail) {
+        this._tcpGripperRail.scale.z = Math.max(0.6, (cap + 16) / 74.0);
+      }
+      this.tcpGripperJaws.forEach(({ holder, sgn }) => {
+        if (holder) holder.position.z = sgn * halfGap;
+      });
+    }
+    this._syncTcpGripperLayout();
   }
 
   _applyJointNodeRotation(node, jointIdx, angleDeg, includeSimOffset = true) {
@@ -1495,6 +1592,7 @@ class RobotModel {
       THREE.MathUtils.degToRad(-this.tcpOffset.pitch),
       'YZX'
     );
+    this._syncTcpGripperLayout();
     this.root.updateMatrixWorld(true);
   }
 
