@@ -16,15 +16,20 @@ class RobotModel {
     this.scene = scene;
     this.joints = [0, 0, 0, 0, 0, 0];
     this.simHomeOffsets = [0, 0, 0, 0, 0, 0];
+    this.homeBackoffOffsets = [0, 0, 0, 0, 0, 0];
     this.hasCustomSimHome = false;
     this.robotType = 'articulated_6dof';
     this.appToHwSign = [-1, 1, -1, 1, -1, 1];
     this.tcpOffset = { x: 0, y: 0, z: 65, roll: 0, pitch: 0, yaw: 0 };
+    this.activeToolProfile = null;
     this.gripperOpeningMm = 60.0;
     this.gripperMaxMm = 60.0;
     this.showTcpGripperVisual = true;
     this.defaultToolJawGroups = [];
     this.tcpGripperJaws = [];
+    this.mountedJawNeg = null;
+    this.mountedJawPos = null;
+    this._toolLoadSeq = 0;
     this.selectedLinkIndex = -1;
     this.showDHJointFrames = false;
 
@@ -225,6 +230,11 @@ class RobotModel {
     this.tcpGripperVisual = this.createTcpGripperVisual();
     this.tcpTarget.add(this.tcpGripperVisual);
 
+    this.mountedToolGroup = new THREE.Group();
+    this.mountedToolGroup.name = 'Mounted_Tool_STL_Group';
+    this.mountedToolGroup.userData = { targetType: 'mounted_tool' };
+    this.flangeNode.add(this.mountedToolGroup);
+
     this.toolMesh = this.createDefaultToolMesh();
     this.toolMesh.position.y = 12; // Mounted flush on top of J6 flange face (not floating at TCP tip!)
     this.flangeNode.add(this.toolMesh);
@@ -280,6 +290,14 @@ class RobotModel {
       } else {
         this.linkMaterials[i].emissive.setHex(0x000000);
       }
+    }
+    const toolColliding = this._collidingLinks.has(7);
+    if (this.mountedToolGroup) {
+      this.mountedToolGroup.traverse((c) => {
+        if (c.isMesh && c.material && c.material.emissive) {
+          c.material.emissive.setHex(toolColliding ? 0x991b1b : 0x000000);
+        }
+      });
     }
   }
 
@@ -544,6 +562,110 @@ class RobotModel {
     off.ry = 0;
     off.rz = 0;
     this.applyLinkOffsets();
+  }
+
+  /**
+   * Ràng buộc CAD: Đồng tâm Part i với trục quay của Khớp Ji (căn tâm hình học về trục quay, giữ nguyên cao độ dọc trục).
+   */
+  constrainPartConcentricToJoint(linkIndex) {
+    const holder = this.meshHolders[linkIndex];
+    const mesh = this.linkMeshes[linkIndex];
+    const jointNode = this.parentNodes[linkIndex];
+    if (!holder || !mesh || !jointNode) return null;
+
+    this.root.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(mesh);
+    if (box.isEmpty()) return null;
+
+    const worldCenter = new THREE.Vector3();
+    box.getCenter(worldCenter);
+    const localCenter = jointNode.worldToLocal(worldCenter.clone());
+
+    const rotAxis = (this.linkOffsets[linkIndex]?.rot_axis || 'z').toLowerCase();
+    // Three.js local coords: X = Rob X, Y = Rob Z, Z = -Rob Y
+    if (rotAxis !== 'x') holder.position.x -= localCenter.x;
+    if (rotAxis !== 'z') holder.position.y -= localCenter.y; // Three Y = Rob Z
+    if (rotAxis !== 'y') holder.position.z -= localCenter.z; // Three Z = -Rob Y
+    this.root.updateMatrixWorld(true);
+    return this.readBackOffsetFromHolder(linkIndex);
+  }
+
+  /**
+   * Ràng buộc CAD: Áp sát / Nối tiếp mặt Part i vào mặt Part cha (hoặc mặt sàn Z=0 nếu Part 0).
+   */
+  constrainPartMateToParent(linkIndex) {
+    const holder = this.meshHolders[linkIndex];
+    const mesh = this.linkMeshes[linkIndex];
+    if (!holder || !mesh) return null;
+
+    this.root.updateMatrixWorld(true);
+    const childBox = new THREE.Box3().setFromObject(mesh);
+    if (childBox.isEmpty()) return null;
+
+    if (linkIndex === 0) {
+      // Mate Base bottom flush to floor (Three.js Y = 0 -> Robotics Z = 0)
+      holder.position.y -= childBox.min.y;
+      this.root.updateMatrixWorld(true);
+      return this.readBackOffsetFromHolder(0);
+    }
+
+    const parentMesh = this.linkMeshes[linkIndex - 1];
+    const parentNode = this.parentNodes[linkIndex - 1];
+    const childNode = this.parentNodes[linkIndex];
+    if (!parentMesh || !parentNode || !childNode) return null;
+
+    const parentBox = new THREE.Box3().setFromObject(parentMesh);
+    if (parentBox.isEmpty()) return null;
+
+    const pOrg = new THREE.Vector3();
+    const cOrg = new THREE.Vector3();
+    parentNode.getWorldPosition(pOrg);
+    childNode.getWorldPosition(cOrg);
+    const dir = cOrg.clone().sub(pOrg);
+    if (dir.lengthSq() < 1e-4) {
+      const pCenter = new THREE.Vector3();
+      const cCenter = new THREE.Vector3();
+      parentBox.getCenter(pCenter);
+      childBox.getCenter(cCenter);
+      dir.copy(cCenter).sub(pCenter);
+    }
+    if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
+
+    // Pick dominant world axis (X, Y=Rob Z, Z=-Rob Y)
+    const ax = Math.abs(dir.x), ay = Math.abs(dir.y), az = Math.abs(dir.z);
+    const worldShift = new THREE.Vector3(0, 0, 0);
+    if (ay >= ax && ay >= az) {
+      worldShift.y = (dir.y >= 0) ? (parentBox.max.y - childBox.min.y) : (parentBox.min.y - childBox.max.y);
+    } else if (ax >= ay && ax >= az) {
+      worldShift.x = (dir.x >= 0) ? (parentBox.max.x - childBox.min.x) : (parentBox.min.x - childBox.max.x);
+    } else {
+      worldShift.z = (dir.z >= 0) ? (parentBox.max.z - childBox.min.z) : (parentBox.min.z - childBox.max.z);
+    }
+
+    const curWorld = new THREE.Vector3();
+    holder.getWorldPosition(curWorld);
+    const targetWorld = curWorld.add(worldShift);
+    const localPos = childNode.worldToLocal(targetWorld);
+    holder.position.copy(localPos);
+    this.root.updateMatrixWorld(true);
+    return this.readBackOffsetFromHolder(linkIndex);
+  }
+
+  /**
+   * Xoay nhanh Part i theo bước 90° quanh trục Robotics X/Y/Z.
+   */
+  rotatePartStep90(linkIndex, axis = 'z', dir = 1) {
+    const holder = this.meshHolders[linkIndex];
+    if (!holder) return null;
+    const angle = (Math.PI / 2) * (dir >= 0 ? 1 : -1);
+    const threeAxis = axis === 'x'
+      ? new THREE.Vector3(1, 0, 0)
+      : (axis === 'y' ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0));
+    const q = new THREE.Quaternion().setFromAxisAngle(threeAxis, angle);
+    holder.quaternion.premultiply(q);
+    holder.rotation.setFromQuaternion(holder.quaternion, 'XYZ');
+    this.root.updateMatrixWorld(true);
+    return this.readBackOffsetFromHolder(linkIndex);
   }
 
   /**
@@ -1489,32 +1611,600 @@ class RobotModel {
     return group;
   }
 
-  setTcpGripperVisualVisible(visible) {
-    this.showTcpGripperVisual = !!visible;
-    this._syncTcpGripperLayout();
-  }
-
   _syncTcpGripperLayout() {
     if (!this.tcpGripperVisual) return;
-    // Show TCP jaw visual whenever user enables it AND default procedural toolMesh is hidden (custom STL model)
     const defaultToolShown = !!(this.toolMesh && this.toolMesh.visible);
-    this.tcpGripperVisual.visible = this.showTcpGripperVisual && !defaultToolShown;
+    const hasMountedStl = !!(this.mountedToolGroup && this.mountedToolGroup.children.length > 0 && this.mountedToolGroup.visible);
+    const isServo = !this.activeToolProfile || this.activeToolProfile.control_type === 'servo_mm';
+    this.tcpGripperVisual.visible = this.showTcpGripperVisual && !defaultToolShown && !hasMountedStl && isServo;
 
     // Align gripper approach axis with dominant TCP offset vector from J6 flange
     const ox = this.tcpOffset?.x || 0;
     const oy = this.tcpOffset?.y || 0;
     const oz = this.tcpOffset?.z || 0;
     if (Math.abs(oz) > Math.abs(ox) && Math.abs(oz) >= Math.abs(oy)) {
-      // Approach along +Y_three (Robotics +Z): rotate local +X to +Y_three
       this.tcpGripperVisual.rotation.set(0, 0, Math.PI / 2);
     } else if (Math.abs(oy) > Math.abs(ox)) {
-      // Approach along -Z_three (Robotics +Y)
       const s = oy >= 0 ? 1 : -1;
       this.tcpGripperVisual.rotation.set(0, s * (Math.PI / 2), 0);
     } else {
-      // Approach along +X (matches LAKRobo6 default tcp_offset.x = +61.5 mm)
       this.tcpGripperVisual.rotation.set(0, ox >= 0 ? 0 : Math.PI, 0);
     }
+  }
+
+  updateMountedToolTransform(mo) {
+    if (!this.mountedToolGroup || !mo) return;
+    const r = (deg) => THREE.MathUtils.degToRad(deg || 0);
+    // Robotics (X, Y, Z) -> Three.js (X, Z, -Y)
+    this.mountedToolGroup.position.set(mo.dx || 0, mo.dz || 0, -(mo.dy || 0));
+    this.mountedToolGroup.rotation.set(r(mo.rx), r(mo.rz), r(-(mo.ry || 0)), 'XYZ');
+    const sc = Math.max(0.05, parseFloat(mo.scale) || 1.0);
+    this.mountedToolGroup.scale.set(sc, sc, sc);
+    this.root.updateMatrixWorld(true);
+  }
+
+  /**
+   * Tự động tính vị trí mũi kẹp/công tác (TCP) trong hệ tọa độ mặt bích J6 theo vị trí lắp ráp thực tế của Tool.
+   */
+  syncTcpToMountedToolTip() {
+    if (!this.mountedToolGroup || !this.mountedToolGroup.visible || !this.flangeNode) return null;
+    this.root.updateMatrixWorld(true);
+    const invFlange = new THREE.Matrix4().copy(this.flangeNode.matrixWorld).invert();
+    const box = new THREE.Box3();
+    const tmp = new THREE.Vector3();
+    let hasJaws = false;
+
+    const addMeshToBox = (rootObj) => {
+      if (!rootObj) return;
+      rootObj.traverse((obj) => {
+        if (!obj.isMesh || !obj.visible || !obj.geometry?.attributes?.position) return;
+        const pos = obj.geometry.attributes.position;
+        const step = Math.max(1, Math.floor(pos.count / 300));
+        const mToFlange = new THREE.Matrix4().multiplyMatrices(invFlange, obj.matrixWorld);
+        for (let i = 0; i < pos.count; i += step) {
+          tmp.fromBufferAttribute(pos, i).applyMatrix4(mToFlange);
+          box.expandByPoint(tmp);
+          hasJaws = true;
+        }
+      });
+    };
+
+    if (this.mountedJawNeg || this.mountedJawPos) {
+      addMeshToBox(this.mountedJawNeg);
+      addMeshToBox(this.mountedJawPos);
+    }
+    if (!hasJaws) {
+      addMeshToBox(this.mountedToolGroup);
+    }
+    if (!hasJaws || box.isEmpty()) return null;
+
+    // Pick center of jaws (or farthest face from flange origin 0,0,0 along dominant axis)
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    // In flange Three.js coords: Robotics (X, Y, Z) = Three (X, -Z, Y)
+    const tipRob = {
+      x: Math.round(center.x * 10) / 10,
+      y: Math.round(-center.z * 10) / 10,
+      z: Math.round(center.y * 10) / 10,
+      roll: this.tcpOffset?.roll ?? 0,
+      pitch: this.tcpOffset?.pitch ?? 0,
+      yaw: this.tcpOffset?.yaw ?? 0
+    };
+    this.setTCPOffset(tipRob);
+    return tipRob;
+  }
+
+  _readMountedToolOffsetFromGroup() {
+    if (!this.mountedToolGroup) return null;
+    const g = this.mountedToolGroup;
+    const deg = (rad) => Math.round(THREE.MathUtils.radToDeg(rad) * 10) / 10;
+    const rnd = (v) => Math.round(v * 10) / 10;
+    const r2 = (v) => Math.round(v * 100) / 100;
+    return {
+      dx: rnd(g.position.x),
+      dy: rnd(-g.position.z),
+      dz: rnd(g.position.y),
+      rx: deg(g.rotation.x),
+      ry: deg(-g.rotation.z),
+      rz: deg(g.rotation.y),
+      scale: r2(Math.max(0.1, g.scale.x || 1.0))
+    };
+  }
+
+  _robAxisToThreeVec(axisStr) {
+    const s = String(axisStr || 'z').toLowerCase();
+    const sign = s.startsWith('-') ? -1 : 1;
+    const a = s.replace(/^[+-]/, '');
+    if (a === 'x') return new THREE.Vector3(sign, 0, 0);
+    if (a === 'y') return new THREE.Vector3(0, 0, -sign); // Robotics +Y = Three -Z
+    return new THREE.Vector3(0, sign, 0);                 // Robotics +Z = Three +Y
+  }
+
+  /**
+   * Ràng buộc Tool: Đồng tâm mặt bích J6 (dx=0, dy=0, dz=0).
+   */
+  constrainToolConcentricFlange() {
+    const cur = this._readMountedToolOffsetFromGroup() || { rx: 0, ry: 0, rz: 0, scale: 1.0 };
+    const mo = { ...cur, dx: 0, dy: 0, dz: 0 };
+    if (this.activeToolProfile) this.activeToolProfile.mount_offset = mo;
+    this.updateMountedToolTransform(mo);
+    return mo;
+  }
+
+  /**
+   * Ràng buộc Tool: Áp sát mặt đáy/lưng của Tool chạm khít mặt bích J6 (0) dọc theo trục Robotics X/Y/Z.
+   */
+  constrainToolFlushToFlange(axis = 'z', sign = 1) {
+    if (!this.mountedToolGroup || !this.flangeNode) return null;
+    this.root.updateMatrixWorld(true);
+
+    const invFlange = new THREE.Matrix4().copy(this.flangeNode.matrixWorld).invert();
+    const localBox = new THREE.Box3();
+    const tmp = new THREE.Vector3();
+    let hasVerts = false;
+
+    this.mountedToolGroup.traverse((obj) => {
+      if (!obj.isMesh || !obj.visible || !obj.geometry) return;
+      const pos = obj.geometry.attributes?.position;
+      if (!pos) return;
+      const step = Math.max(1, Math.floor(pos.count / 400));
+      const mToFlange = new THREE.Matrix4().multiplyMatrices(invFlange, obj.matrixWorld);
+      for (let i = 0; i < pos.count; i += step) {
+        tmp.fromBufferAttribute(pos, i).applyMatrix4(mToFlange);
+        localBox.expandByPoint(tmp);
+        hasVerts = true;
+      }
+    });
+    if (!hasVerts || localBox.isEmpty()) return null;
+
+    // Convert Three localBox to Robotics local min/max: Rob(X, Y, Z) = Three(X, -Z, Y)
+    const robMin = { x: localBox.min.x, y: -localBox.max.z, z: localBox.min.y };
+    const robMax = { x: localBox.max.x, y: -localBox.min.z, z: localBox.max.y };
+    const cur = this._readMountedToolOffsetFromGroup() || { dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0, scale: 1.0 };
+    const ax = String(axis || 'z').toLowerCase();
+    const shift = (sign >= 0) ? -robMin[ax] : -robMax[ax];
+    const key = `d${ax}`;
+    cur[key] = Math.round(((cur[key] || 0) + shift) * 10) / 10;
+
+    if (this.activeToolProfile) this.activeToolProfile.mount_offset = cur;
+    this.updateMountedToolTransform(cur);
+    return cur;
+  }
+
+  /**
+   * Ràng buộc Tool: Căn trục của Tool thẳng hàng (song song/đồng trục) theo trục của Khớp J1..J6 hoặc Mặt bích.
+   */
+  alignToolAxisToJoint(targetJointIndex = 6, toolAxis = 'z', jointAxis = 'z') {
+    if (!this.mountedToolGroup || !this.flangeNode) return null;
+    this.root.updateMatrixWorld(true);
+
+    const refNode = (targetJointIndex === 6)
+      ? this.flangeNode
+      : (this.parentNodes[targetJointIndex] || this.flangeNode);
+
+    const refWorldQuat = new THREE.Quaternion();
+    refNode.getWorldQuaternion(refWorldQuat);
+    const targetWorldVec = this._robAxisToThreeVec(jointAxis).applyQuaternion(refWorldQuat).normalize();
+
+    const flangeWorldQuat = new THREE.Quaternion();
+    this.flangeNode.getWorldQuaternion(flangeWorldQuat);
+    const targetInFlange = targetWorldVec.clone().applyQuaternion(flangeWorldQuat.clone().invert()).normalize();
+
+    const toolLocalVec = this._robAxisToThreeVec(toolAxis).normalize();
+    const q = new THREE.Quaternion().setFromUnitVectors(toolLocalVec, targetInFlange);
+    this.mountedToolGroup.quaternion.copy(q);
+    this.mountedToolGroup.rotation.setFromQuaternion(this.mountedToolGroup.quaternion, 'XYZ');
+    this.root.updateMatrixWorld(true);
+
+    const mo = this._readMountedToolOffsetFromGroup();
+    if (mo && this.activeToolProfile) this.activeToolProfile.mount_offset = mo;
+    return mo;
+  }
+
+  resolveCadTargetFromObject(threeObj) {
+    let cur = threeObj;
+    while (cur) {
+      if (cur.userData && cur.userData.targetType === 'mounted_tool') {
+        return {
+          type: 'mounted_tool',
+          index: 0,
+          key: 'mounted_tool',
+          name: this.activeToolProfile?.name || 'Tool (Tay gắp)',
+          object: this.mountedToolGroup
+        };
+      }
+      if (cur.userData && cur.userData.linkIndex !== undefined) {
+        const idx = cur.userData.linkIndex;
+        return {
+          type: 'robot_link',
+          index: idx,
+          key: `link_${idx}`,
+          name: this.linkOffsets[idx]?.name || `Part ${idx}`,
+          object: this.meshHolders[idx]
+        };
+      }
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  _quatFromTwoUnitVectors(u, v) {
+    const a = u.clone().normalize();
+    const b = v.clone().normalize();
+    const dot = a.dot(b);
+    if (dot > 0.999999) return new THREE.Quaternion();
+    if (dot < -0.999999) {
+      const ortho = Math.abs(a.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      const axis = new THREE.Vector3().crossVectors(a, ortho).normalize();
+      return new THREE.Quaternion().setFromAxisAngle(axis, Math.PI);
+    }
+    return new THREE.Quaternion().setFromUnitVectors(a, b);
+  }
+
+  /**
+   * Bộ giải ràng buộc lắp ráp CAD 3D:
+   * - mate: 2 mặt phẳng áp vô nhau (pháp tuyến ngược chiều)
+   * - flush: 2 mặt phẳng đồng phẳng cùng chiều (pháp tuyến cùng chiều)
+   * - concentric: 2 trục / lỗ trụ đồng tâm thẳng hàng
+   * - point: trùng điểm / tâm
+   */
+  applyCadMate(pick1, pick2, mateType = 'mate', options = {}) {
+    if (!pick1 || !pick2) return { ok: false, error: 'Thiếu đối tượng chọn.' };
+    const t1 = this.resolveCadTargetFromObject(pick1.object);
+    const t2 = this.resolveCadTargetFromObject(pick2.object);
+    if (!t1 || !t1.object) return { ok: false, error: 'Chi tiết 1 phải là Part của Robot hoặc Tay gắp.' };
+    if (!t2 || !t2.object) return { ok: false, error: 'Chi tiết 2 không hợp lệ.' };
+    if (t1.key === t2.key) return { ok: false, error: 'Hãy chọn 2 chi tiết khác nhau!' };
+
+    this.root.updateMatrixWorld(true);
+    const obj1 = t1.object;
+    const parent1 = obj1.parent;
+    if (!parent1) return { ok: false, error: 'Không tìm thấy hệ tọa độ cha của chi tiết 1.' };
+
+    const flip = !!options.flip;
+    const offsetMm = parseFloat(options.offsetMm) || 0;
+
+    // Anchor point in obj1 local space BEFORE rotating
+    const anchor1World = (pick1.centroid || pick1.origin || pick1.point).clone();
+    const anchor1Local = obj1.worldToLocal(anchor1World.clone());
+
+    let qDelta = new THREE.Quaternion();
+    if (mateType === 'mate' || mateType === 'flush') {
+      if (!pick1.normal || !pick2.normal) return { ok: false, error: 'Hãy chọn 2 mặt phẳng hợp lệ.' };
+      const wantOpposite = (mateType === 'mate') ? !flip : flip;
+      const targetN = wantOpposite ? pick2.normal.clone().negate() : pick2.normal.clone();
+      qDelta = this._quatFromTwoUnitVectors(pick1.normal, targetN);
+    } else if (mateType === 'concentric') {
+      if (!pick1.axis || !pick2.axis) return { ok: false, error: 'Hãy chọn 2 trục / bề mặt trụ hợp lệ.' };
+      let targetA = pick2.axis.clone().normalize();
+      if (pick1.axis.dot(targetA) < 0) targetA.negate();
+      if (flip) targetA.negate();
+      qDelta = this._quatFromTwoUnitVectors(pick1.axis, targetA);
+    }
+
+    // Apply world rotation to obj1
+    const oldWorldQuat = new THREE.Quaternion();
+    obj1.getWorldQuaternion(oldWorldQuat);
+    const newWorldQuat = qDelta.clone().multiply(oldWorldQuat);
+    const parentWorldQuat = new THREE.Quaternion();
+    parent1.getWorldQuaternion(parentWorldQuat);
+    const newLocalQuat = parentWorldQuat.clone().invert().multiply(newWorldQuat);
+    obj1.quaternion.copy(newLocalQuat);
+    obj1.rotation.setFromQuaternion(obj1.quaternion, 'XYZ');
+    this.root.updateMatrixWorld(true);
+
+    // Where anchor1 landed in world space after rotation
+    const anchor1After = anchor1Local.clone().applyMatrix4(obj1.matrixWorld);
+    let worldShift = new THREE.Vector3();
+
+    if (mateType === 'mate' || mateType === 'flush') {
+      const p2 = (pick2.centroid || pick2.point).clone();
+      const n2 = pick2.normal.clone().normalize();
+      const signedDist = p2.sub(anchor1After).dot(n2) + offsetMm;
+      worldShift = n2.multiplyScalar(signedDist);
+    } else if (mateType === 'concentric') {
+      const p2 = (pick2.origin || pick2.centroid || pick2.point).clone();
+      const a2 = pick2.axis.clone().normalize();
+      const delta = p2.sub(anchor1After);
+      const axial = a2.clone().multiplyScalar(delta.dot(a2));
+      worldShift = delta.sub(axial);
+    } else if (mateType === 'point') {
+      const p2 = (pick2.point || pick2.centroid || pick2.origin).clone();
+      worldShift = p2.sub(anchor1After);
+    }
+
+    const curWorldPos = new THREE.Vector3();
+    obj1.getWorldPosition(curWorldPos);
+    const targetWorldPos = curWorldPos.add(worldShift);
+    obj1.position.copy(parent1.worldToLocal(targetWorldPos));
+    this.root.updateMatrixWorld(true);
+
+    if (t1.type === 'mounted_tool') {
+      const mo = this._readMountedToolOffsetFromGroup();
+      if (mo && this.activeToolProfile) this.activeToolProfile.mount_offset = mo;
+      return { ok: true, target: t1, mountOffset: mo };
+    } else {
+      const off = this.readBackOffsetFromHolder(t1.index);
+      return { ok: true, target: t1, linkOffset: off };
+    }
+  }
+
+  /**
+   * Xoay nhanh Tool bước 90° quanh trục X/Y/Z của mặt bích J6.
+   */
+  rotateToolStep90(axis = 'z', dir = 1) {
+    if (!this.mountedToolGroup) return null;
+    const angle = (Math.PI / 2) * (dir >= 0 ? 1 : -1);
+    const v = this._robAxisToThreeVec(axis);
+    const q = new THREE.Quaternion().setFromAxisAngle(v, angle);
+    this.mountedToolGroup.quaternion.premultiply(q);
+    this.mountedToolGroup.rotation.setFromQuaternion(this.mountedToolGroup.quaternion, 'XYZ');
+    this.root.updateMatrixWorld(true);
+
+    const mo = this._readMountedToolOffsetFromGroup();
+    if (mo && this.activeToolProfile) this.activeToolProfile.mount_offset = mo;
+    return mo;
+  }
+
+  resolveCadTargetFromObject(threeObj) {
+    let cur = threeObj;
+    while (cur) {
+      if (cur.userData && cur.userData.targetType === 'mounted_tool') {
+        return {
+          type: 'mounted_tool',
+          index: 0,
+          key: 'mounted_tool',
+          name: this.activeToolProfile?.name || 'Tool (Tay gắp)',
+          object: this.mountedToolGroup
+        };
+      }
+      if (cur.userData && cur.userData.linkIndex !== undefined) {
+        const idx = cur.userData.linkIndex;
+        return {
+          type: 'robot_link',
+          index: idx,
+          key: `link_${idx}`,
+          name: this.linkOffsets[idx]?.name || `Part ${idx}`,
+          object: this.meshHolders[idx]
+        };
+      }
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  _quatFromTwoUnitVectors(u, v) {
+    const a = u.clone().normalize();
+    const b = v.clone().normalize();
+    const dot = a.dot(b);
+    if (dot > 0.999999) return new THREE.Quaternion();
+    if (dot < -0.999999) {
+      const ortho = Math.abs(a.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      const axis = new THREE.Vector3().crossVectors(a, ortho).normalize();
+      return new THREE.Quaternion().setFromAxisAngle(axis, Math.PI);
+    }
+    return new THREE.Quaternion().setFromUnitVectors(a, b);
+  }
+
+  /**
+   * Bộ giải ràng buộc lắp ráp CAD 3D:
+   * - mate: 2 mặt phẳng áp vô nhau (pháp tuyến ngược chiều)
+   * - flush: 2 mặt phẳng đồng phẳng cùng chiều (pháp tuyến cùng chiều)
+   * - concentric: 2 trục / lỗ trụ đồng tâm thẳng hàng
+   * - point: trùng điểm / tâm
+   */
+  applyCadMate(pick1, pick2, mateType = 'mate', options = {}) {
+    if (!pick1 || !pick2) return { ok: false, error: 'Thiếu đối tượng chọn.' };
+    const t1 = this.resolveCadTargetFromObject(pick1.object);
+    const t2 = this.resolveCadTargetFromObject(pick2.object);
+    if (!t1 || !t1.object) return { ok: false, error: 'Chi tiết 1 phải là Part của Robot hoặc Tay gắp.' };
+    if (!t2 || !t2.object) return { ok: false, error: 'Chi tiết 2 không hợp lệ.' };
+    if (t1.key === t2.key) return { ok: false, error: 'Hãy chọn 2 chi tiết khác nhau!' };
+
+    this.root.updateMatrixWorld(true);
+    const obj1 = t1.object;
+    const parent1 = obj1.parent;
+    if (!parent1) return { ok: false, error: 'Không tìm thấy hệ tọa độ cha của chi tiết 1.' };
+
+    const flip = !!options.flip;
+    const offsetMm = parseFloat(options.offsetMm) || 0;
+
+    // Anchor point in obj1 local space BEFORE rotating
+    const anchor1World = (pick1.centroid || pick1.origin || pick1.point).clone();
+    const anchor1Local = obj1.worldToLocal(anchor1World.clone());
+
+    let qDelta = new THREE.Quaternion();
+    if (mateType === 'mate' || mateType === 'flush') {
+      if (!pick1.normal || !pick2.normal) return { ok: false, error: 'Hãy chọn 2 mặt phẳng hợp lệ.' };
+      const wantOpposite = (mateType === 'mate') ? !flip : flip;
+      const targetN = wantOpposite ? pick2.normal.clone().negate() : pick2.normal.clone();
+      qDelta = this._quatFromTwoUnitVectors(pick1.normal, targetN);
+    } else if (mateType === 'concentric') {
+      if (!pick1.axis || !pick2.axis) return { ok: false, error: 'Hãy chọn 2 trục / bề mặt trụ hợp lệ.' };
+      let targetA = pick2.axis.clone().normalize();
+      if (pick1.axis.dot(targetA) < 0) targetA.negate();
+      if (flip) targetA.negate();
+      qDelta = this._quatFromTwoUnitVectors(pick1.axis, targetA);
+    }
+
+    // Apply world rotation to obj1
+    const oldWorldQuat = new THREE.Quaternion();
+    obj1.getWorldQuaternion(oldWorldQuat);
+    const newWorldQuat = qDelta.clone().multiply(oldWorldQuat);
+    const parentWorldQuat = new THREE.Quaternion();
+    parent1.getWorldQuaternion(parentWorldQuat);
+    const newLocalQuat = parentWorldQuat.clone().invert().multiply(newWorldQuat);
+    obj1.quaternion.copy(newLocalQuat);
+    obj1.rotation.setFromQuaternion(obj1.quaternion, 'XYZ');
+    this.root.updateMatrixWorld(true);
+
+    // Where anchor1 landed in world space after rotation
+    const anchor1After = anchor1Local.clone().applyMatrix4(obj1.matrixWorld);
+    let worldShift = new THREE.Vector3();
+
+    if (mateType === 'mate' || mateType === 'flush') {
+      const p2 = (pick2.centroid || pick2.point).clone();
+      const n2 = pick2.normal.clone().normalize();
+      const signedDist = p2.sub(anchor1After).dot(n2) + offsetMm;
+      worldShift = n2.multiplyScalar(signedDist);
+    } else if (mateType === 'concentric') {
+      const p2 = (pick2.origin || pick2.centroid || pick2.point).clone();
+      const a2 = pick2.axis.clone().normalize();
+      const delta = p2.sub(anchor1After);
+      const axial = a2.clone().multiplyScalar(delta.dot(a2));
+      worldShift = delta.sub(axial);
+    } else if (mateType === 'point') {
+      const p2 = (pick2.point || pick2.centroid || pick2.origin).clone();
+      worldShift = p2.sub(anchor1After);
+    }
+
+    const curWorldPos = new THREE.Vector3();
+    obj1.getWorldPosition(curWorldPos);
+    const targetWorldPos = curWorldPos.add(worldShift);
+    obj1.position.copy(parent1.worldToLocal(targetWorldPos));
+    this.root.updateMatrixWorld(true);
+
+    if (t1.type === 'mounted_tool') {
+      const mo = this._readMountedToolOffsetFromGroup();
+      if (mo && this.activeToolProfile) this.activeToolProfile.mount_offset = mo;
+      return { ok: true, target: t1, mountOffset: mo };
+    } else {
+      const off = this.readBackOffsetFromHolder(t1.index);
+      return { ok: true, target: t1, linkOffset: off };
+    }
+  }
+
+  async setActiveToolProfile(toolProfile) {
+    this.activeToolProfile = toolProfile || null;
+    const seq = ++this._toolLoadSeq;
+
+    if (this.mountedToolGroup) {
+      while (this.mountedToolGroup.children.length > 0) {
+        const ch = this.mountedToolGroup.children[0];
+        this.mountedToolGroup.remove(ch);
+      }
+    }
+    this.mountedJawNeg = null;
+    this.mountedJawPos = null;
+
+    if (!toolProfile || toolProfile.id === 'none') {
+      if (this.mountedToolGroup) this.mountedToolGroup.visible = false;
+      this._syncTcpGripperLayout();
+      return;
+    }
+
+    const mo = toolProfile.mount_offset || {};
+    const r = (deg) => THREE.MathUtils.degToRad(deg || 0);
+    if (this.mountedToolGroup) {
+      this.updateMountedToolTransform(mo);
+      this.mountedToolGroup.visible = this.showTcpGripperVisual;
+    }
+
+    const loadStlBuffer = async (url) => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      const loader = new THREE.STLLoader();
+      const geom = loader.parse(buf);
+      // Exported tool STL is in Robotics Z-up (X, Y, Z) -> Three.js (X, Z, -Y) via rotateX(-pi/2)
+      geom.rotateX(-Math.PI / 2);
+      geom.computeVertexNormals();
+      return geom;
+    };
+
+    try {
+      if (toolProfile.body_stl && toolProfile.jaw_neg_stl && toolProfile.jaw_pos_stl && typeof THREE.STLLoader !== 'undefined') {
+        const [gBody, gNeg, gPos] = await Promise.all([
+          loadStlBuffer(toolProfile.body_stl),
+          loadStlBuffer(toolProfile.jaw_neg_stl),
+          loadStlBuffer(toolProfile.jaw_pos_stl),
+        ]);
+        if (seq !== this._toolLoadSeq) return;
+        const bodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.42, metalness: 0.45 });
+        const jawMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.35, metalness: 0.35 });
+        const mBody = new THREE.Mesh(gBody, bodyMat);
+        const mNeg = new THREE.Mesh(gNeg, jawMat);
+        const mPos = new THREE.Mesh(gPos, jawMat);
+        [mBody, mNeg, mPos].forEach(m => {
+          m.castShadow = true;
+          m.receiveShadow = true;
+          m.userData = { targetType: 'mounted_tool' };
+        });
+        this.mountedJawNeg = mNeg;
+        this.mountedJawPos = mPos;
+        this.mountedToolGroup.add(mBody, mNeg, mPos);
+        this.setGripperOpeningMm(this.gripperOpeningMm, this.gripperMaxMm);
+      } else if (toolProfile.stl_file && typeof THREE.STLLoader !== 'undefined') {
+        const gFull = await loadStlBuffer(toolProfile.stl_file);
+        if (seq !== this._toolLoadSeq) return;
+        const toolMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.38, metalness: 0.42 });
+        const mTool = new THREE.Mesh(gFull, toolMat);
+        mTool.castShadow = true;
+        mTool.receiveShadow = true;
+        mTool.userData = { targetType: 'mounted_tool' };
+        this.mountedToolGroup.add(mTool);
+      } else {
+        // Procedural tool mesh for pneumatic / drill / welder / pen profiles without custom STL yet
+        const proc = this._createProceduralToolByCategory(toolProfile);
+        if (proc) this.mountedToolGroup.add(proc);
+      }
+    } catch (e) {
+      console.warn('Failed to load tool STL:', e);
+    }
+    this._syncTcpGripperLayout();
+  }
+
+  _createProceduralToolByCategory(tool) {
+    const g = new THREE.Group();
+    const cat = tool?.category || 'none';
+    const matDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.55 });
+    const matMetal = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.28, metalness: 0.78 });
+    const len = Math.max(40, tool?.collision?.length_mm || 90);
+    if (cat === 'spindle_drill') {
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(18, 18, len * 0.58, 24), matDark);
+      body.rotation.z = -Math.PI / 2;
+      body.position.x = len * 0.29;
+      const bit = new THREE.Mesh(new THREE.CylinderGeometry(2.5, 4.5, len * 0.42, 16), matMetal);
+      bit.rotation.z = -Math.PI / 2;
+      bit.position.x = len * 0.79;
+      g.add(body, bit);
+    } else if (cat === 'welder') {
+      const handle = new THREE.Mesh(new THREE.CylinderGeometry(11, 13, len * 0.65, 20), matDark);
+      handle.rotation.z = -Math.PI / 2;
+      handle.position.x = len * 0.325;
+      const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(4, 9, len * 0.35, 20), new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.3, metalness: 0.8 }));
+      nozzle.rotation.z = -Math.PI / 2;
+      nozzle.position.x = len * 0.825;
+      g.add(handle, nozzle);
+    } else if (cat === 'pen_plotter') {
+      const holder = new THREE.Mesh(new THREE.CylinderGeometry(9, 9, len * 0.65, 20), matDark);
+      holder.rotation.z = -Math.PI / 2;
+      holder.position.x = len * 0.325;
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(4.5, len * 0.35, 16), new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.4 }));
+      tip.rotation.z = -Math.PI / 2;
+      tip.position.x = len * 0.825;
+      g.add(holder, tip);
+    } else {
+      // Pneumatic gripper
+      const body = new THREE.Mesh(new THREE.BoxGeometry(len * 0.55, 24, 44), matMetal);
+      body.position.x = len * 0.275;
+      g.add(body);
+      for (const sgn of [-1, 1]) {
+        const jaw = new THREE.Mesh(new THREE.BoxGeometry(len * 0.45, 12, 6), matDark);
+        jaw.position.set(len * 0.775, 0, sgn * 14);
+        g.add(jaw);
+      }
+    }
+    g.traverse((c) => { c.userData = { targetType: 'mounted_tool' }; });
+    return g;
+  }
+
+  setTcpGripperVisualVisible(visible) {
+    this.showTcpGripperVisual = !!visible;
+    if (this.mountedToolGroup && this.activeToolProfile && this.activeToolProfile.id !== 'none') {
+      this.mountedToolGroup.visible = this.showTcpGripperVisual;
+    }
+    this._syncTcpGripperLayout();
   }
 
   setGripperOpeningMm(widthMm, maxMm = 60) {
@@ -1523,6 +2213,14 @@ class RobotModel {
     this.gripperMaxMm = cap;
     this.gripperOpeningMm = w;
     const halfGap = w * 0.5;
+
+    // Animate converted MGN7C real STL jaws along Robotics Y (Three.js -Z)!
+    if (this.mountedJawNeg) {
+      this.mountedJawNeg.position.z = +halfGap; // Robotics -Y
+    }
+    if (this.mountedJawPos) {
+      this.mountedJawPos.position.z = -halfGap; // Robotics +Y
+    }
 
     if (Array.isArray(this.defaultToolJawGroups)) {
       this.defaultToolJawGroups.forEach(({ holder, sgn }) => {
@@ -1566,6 +2264,12 @@ class RobotModel {
     if (Array.isArray(offsets) && offsets.length >= 6) {
       this.simHomeOffsets = offsets.slice(0, 6).map(v => parseFloat(v) || 0);
       this.setJointAngles(this.joints);
+    }
+  }
+
+  setHomeBackoffOffsets(offsets) {
+    if (Array.isArray(offsets) && offsets.length >= 6) {
+      this.homeBackoffOffsets = offsets.slice(0, 6).map(v => parseFloat(v) || 0);
     }
   }
 

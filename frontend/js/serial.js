@@ -354,6 +354,7 @@ class SerialUI {
             : (st === 'MOVING' || st === 'HOMING')
               ? '#fbbf24'
               : '#4ade80';
+          this._hwState = st;
         }
       }
     }
@@ -372,6 +373,12 @@ class SerialUI {
         const ro = document.getElementById('hw-joints-readout');
         if (ro) {
           ro.textContent = this.lastAppJoints.map((v, i) => `J${i + 1}:${v.toFixed(1)}°`).join(' ');
+        }
+        if (this._isHoming || this._hwState === 'HOMING') {
+          window.app?.setJointsFromExternal?.(this.lastAppJoints);
+          if (this._hwState && this._hwState !== 'HOMING') {
+            this._isHoming = false;
+          }
         }
       }
       const gm = msg.match(/GRIP=([-+]?\d+(?:\.\d+)?)/);
@@ -437,6 +444,28 @@ class SerialUI {
     this.logMessage("ERR", `⚠️ Mất kết nối USB đột ngột (${port || 'COM'})!`);
     if (window.trajectoryManager && window.trajectoryManager.isPlaying) {
       window.trajectoryManager.isPlaying = false;
+    }
+  }
+
+  async sendToolIO(pin, value, label = '') {
+    if (!this.isConnected || this.estopActive) {
+      window.app?.toast?.('⚠️ Hãy kết nối USB STM32 và tắt E-STOP trước khi bật/tắt Tool!', 'warning');
+      return false;
+    }
+    const p = Math.max(1, parseInt(pin, 10) || 1);
+    const v = value ? 1 : 0;
+    const cmd = `$IO,${p},${v}`;
+    this.logMessage('TX', `${cmd} (${label || (v ? 'BẬT' : 'TẮT')})`);
+    try {
+      await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+      return true;
+    } catch (e) {
+      this.logMessage('ERR', 'Lỗi điều khiển Tool IO: ' + e.message);
+      return false;
     }
   }
 
@@ -604,7 +633,8 @@ class SerialUI {
       accel: 2500,
       home_speed_pct: 30,
       home_backoff_deg: 2.0,
-      home_backoff_ms: 4000,
+      home_backoff_deg_axes: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+      home_backoff_ms: 6000,
       home_order: '3,2,6,5,4,1',
       limit_active_level: 0,
       en_active_level: 0,
@@ -670,7 +700,8 @@ class SerialUI {
           <td style="padding: 2px;"><input type="number" id="cfg-ppr-${i}" class="num-input" style="width: 52px; text-align: left;" min="200" max="51200" step="200" value="${cfg.ppr[i]}"></td>
           <td style="padding: 2px;"><input type="number" id="cfg-gear-${i}" class="num-input" style="width: 44px; text-align: left;" min="0.1" max="200" step="0.1" value="${cfg.gear[i]}"></td>
           <td style="padding: 2px;"><input type="number" id="cfg-spd-${i}" class="num-input" style="width: 52px; text-align: left;" min="50" max="24000" step="100" value="${(cfg.axis_speed && cfg.axis_speed[i]) || 2000}" title="Tốc độ riêng của trục J${i + 1} (step/s, tối đa 24000 trên STM32F103VET6 TIM2 25kHz)"></td>
-          <td style="padding: 2px;"><input type="number" id="cfg-sim-off-${i}" class="num-input" style="width: 50px; text-align: left;" min="-360" max="360" step="1" value="${(cfg.sim_home_offset && cfg.sim_home_offset[i]) || 0}" title="Góc bù hiển thị 3D tại gốc Home 0° cho J${i + 1}"></td>
+          <td style="padding: 2px;"><input type="number" id="cfg-sim-off-${i}" class="num-input" style="width: 48px; text-align: left;" min="-360" max="360" step="1" value="${(cfg.sim_home_offset && cfg.sim_home_offset[i]) || 0}" title="Góc bù hiển thị 3D tại gốc Home 0° cho J${i + 1}"></td>
+          <td style="padding: 2px;"><input type="number" id="cfg-home-off-${i}" class="num-input" style="width: 46px; text-align: left;" min="-120" max="120" step="0.5" value="${(Array.isArray(cfg.home_backoff_deg_axes) ? cfg.home_backoff_deg_axes[i] : cfg.home_backoff_deg) ?? 2.0}" title="Số độ đi thêm sau khi chạm công tắc Home cho J${i + 1} (+ rút ra, - đi tiếp hướng ngược lại)"></td>
           <td style="padding: 2px; text-align: center;"><input type="checkbox" id="cfg-inv-${i}" ${cfg.invert[i] ? 'checked' : ''}></td>
           <td style="padding: 2px; text-align: center;"><input type="checkbox" id="cfg-inv-lim-${i}" ${cfg.invert_limit && cfg.invert_limit[i] ? 'checked' : ''}></td>
         </tr>
@@ -740,15 +771,26 @@ class SerialUI {
         const g = document.getElementById(`cfg-gear-${i}`);
         const s = document.getElementById(`cfg-spd-${i}`);
         const simOff = document.getElementById(`cfg-sim-off-${i}`);
+        const homeOff = document.getElementById(`cfg-home-off-${i}`);
         const inv = document.getElementById(`cfg-inv-${i}`);
         const invLim = document.getElementById(`cfg-inv-lim-${i}`);
         if (p && Array.isArray(data.ppr) && data.ppr[i] !== undefined) p.value = data.ppr[i];
         if (g && Array.isArray(data.gear) && data.gear[i] !== undefined) g.value = data.gear[i];
         if (s && Array.isArray(data.axis_speed) && data.axis_speed[i] !== undefined) s.value = data.axis_speed[i];
         if (simOff && Array.isArray(data.sim_home_offset) && data.sim_home_offset[i] !== undefined) simOff.value = data.sim_home_offset[i];
+        if (homeOff) {
+          const val = (Array.isArray(data.home_backoff_deg_axes) && data.home_backoff_deg_axes[i] !== undefined)
+            ? data.home_backoff_deg_axes[i]
+            : (data.home_backoff_deg ?? 2.0);
+          homeOff.value = val;
+        }
         if (inv && Array.isArray(data.invert) && data.invert[i] !== undefined) inv.checked = !!data.invert[i];
         if (invLim && Array.isArray(data.invert_limit) && data.invert_limit[i] !== undefined) invLim.checked = !!data.invert_limit[i];
       }
+      const homeBackoffs = Array.isArray(data.home_backoff_deg_axes) && data.home_backoff_deg_axes.length >= 6
+        ? data.home_backoff_deg_axes
+        : [0, 1, 2, 3, 4, 5].map(() => data.home_backoff_deg ?? 2.0);
+      window.app?.robot?.setHomeBackoffOffsets?.(homeBackoffs);
     };
 
     this._applySettingsToUI = applySettingsToUI;
@@ -795,8 +837,9 @@ class SerialUI {
         max_steps_sec: globalMaxSteps,
         accel: Math.max(100, Math.min(50000, parseFloat(elAccel?.value ?? 2500) || 2500)),
         home_speed_pct: Math.max(5, Math.min(100, parseFloat(elHomePct?.value ?? 30) || 30)),
-        home_backoff_deg: Math.max(0, Math.min(45, parseFloat(elBackoffDeg?.value ?? 2.0) || 0)),
-        home_backoff_ms: Math.max(500, Math.min(20000, parseInt(elBackoffMs?.value ?? '4000', 10) || 4000)),
+        home_backoff_deg: Math.max(-120, Math.min(120, parseFloat(elBackoffDeg?.value ?? 2.0) || 0)),
+        home_backoff_deg_axes: [0, 1, 2, 3, 4, 5].map(i => Math.max(-120, Math.min(120, parseFloat(document.getElementById(`cfg-home-off-${i}`)?.value ?? (elBackoffDeg?.value ?? 2.0)) || 0))),
+        home_backoff_ms: Math.max(500, Math.min(30000, parseInt(elBackoffMs?.value ?? '6000', 10) || 6000)),
         home_order: normalizedOrder,
         baudrate: parseInt(this.baudSelect?.value ?? '115200', 10) || 115200,
         limit_active_level: parseInt(elLimitLvl?.value ?? '0', 10) || 0,
@@ -823,6 +866,7 @@ class SerialUI {
       saveToBackend(next);
       window.app?.syncGripperMaxRange?.(next.gripper_max_mm);
       window.app?.refreshGripperCalSummary?.();
+      window.app?.robot?.setHomeBackoffOffsets?.(next.home_backoff_deg_axes);
       return next;
     };
     this._readMotorSettingsFromUI = readFromUI;
@@ -872,14 +916,39 @@ class SerialUI {
         this.sendGripperPulseUs(next.gripper_open_us, false);
       };
     }
+      const updateHomeBackoffPreview = (offs) => {
+        window.app?.robot?.setHomeBackoffOffsets?.(offs);
+        window.app?.syncFromJoints?.(offs);
+      };
+      if (elBackoffDeg) {
+        const syncCommonBackoff = () => {
+          const v = Math.max(-120, Math.min(120, parseFloat(elBackoffDeg.value ?? 2.0) || 0));
+          for (let i = 0; i < 6; i++) {
+            const hEl = document.getElementById(`cfg-home-off-${i}`);
+            if (hEl) hEl.value = v;
+          }
+          updateHomeBackoffPreview([v, v, v, v, v, v]);
+        };
+        elBackoffDeg.addEventListener('input', syncCommonBackoff);
+        elBackoffDeg.addEventListener('change', syncCommonBackoff);
+      }
     for (let i = 0; i < 6; i++) {
-      ['ppr', 'gear', 'spd', 'inv', 'inv-lim'].forEach(prefix => {
+      ['ppr', 'gear', 'spd', 'home-off', 'inv', 'inv-lim'].forEach(prefix => {
         const el = document.getElementById(`cfg-${prefix}-${i}`);
         if (el) {
           el.addEventListener('change', onSettingChanged);
           el.addEventListener('input', onInputAutoSave);
         }
       });
+      const elHomeOff = document.getElementById(`cfg-home-off-${i}`);
+      if (elHomeOff) {
+        const updateHomeBackoff3D = () => {
+          const offs = [0, 1, 2, 3, 4, 5].map(idx => Math.max(-120, Math.min(120, parseFloat(document.getElementById(`cfg-home-off-${idx}`)?.value ?? 0) || 0)));
+          updateHomeBackoffPreview(offs);
+        };
+        elHomeOff.addEventListener('input', updateHomeBackoff3D);
+        elHomeOff.addEventListener('change', updateHomeBackoff3D);
+      }
       const elSimOff = document.getElementById(`cfg-sim-off-${i}`);
       if (elSimOff) {
         const update3DPreview = () => {
@@ -948,7 +1017,7 @@ class SerialUI {
       `$CFG,LEVEL,${cfg.en_active_level},${cfg.limit_active_level}`,
       `$CFG,HLIM,${cfg.hard_limits_enabled === false ? 0 : 1}`,
       `$CFG,ACCEL,${cfg.accel},${maxStepsClamped}`,
-      `$CFG,HOME,${cfg.home_backoff_deg ?? 2.0},${cfg.home_backoff_ms ?? 4000},${cfg.home_speed_pct ?? 30}`,
+      `$CFG,HOME6,${(Array.isArray(cfg.home_backoff_deg_axes) && cfg.home_backoff_deg_axes.length >= 6 ? cfg.home_backoff_deg_axes : [0,1,2,3,4,5].map(() => cfg.home_backoff_deg ?? 2.0)).join(',')},${cfg.home_backoff_ms ?? 6000},${cfg.home_speed_pct ?? 30}`,
       `$CFG,HORDER,${cfg.home_order || '3,2,6,5,4,1'}`,
       `$CFG,GRIP,${cfg.gripper_close_us ?? 550},${cfg.gripper_open_us ?? 1550},${cfg.gripper_max_mm ?? 60},${cfg.gripper_linkage_mode ?? 0},${cfg.gripper_mid_us ?? 883}`
     ];
@@ -986,6 +1055,7 @@ class SerialUI {
 
   async homeRobot() {
     if (!this.isConnected) return false;
+    this._isHoming = true;
     const speed = this.getMotorSettings().speed || 100;
     const cmd = `G28 F${speed}`;
     this.logMessage('TX', cmd);

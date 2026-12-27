@@ -137,6 +137,7 @@ def _seed_default_user_data(resource_dir: Path, user_data_dir: Path):
 APP_DIR = _resolve_resource_dir()
 USER_DATA_DIR = _resolve_user_data_dir(APP_DIR)
 MODELS_DIR = USER_DATA_DIR / "robot_models"
+TOOLS_DIR = USER_DATA_DIR / "tools"
 EXPORTS_DIR = USER_DATA_DIR / "exports"
 STATE_FILE = USER_DATA_DIR / "active_state.json"
 MOTOR_SETTINGS_FILE = USER_DATA_DIR / "motor_settings.json"
@@ -149,6 +150,7 @@ LEGACY_PROFILE_FILE = USER_DATA_DIR / "robot_profile.json"
 USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
 _seed_default_user_data(APP_DIR, USER_DATA_DIR)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
+TOOLS_DIR.mkdir(parents=True, exist_ok=True)
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -385,6 +387,7 @@ def _load_model_into_runtime(model_id: str) -> dict:
         "joint_limits": dh_lakrobo6.JOINT_LIMITS_DEG,
         "saved_stls": saved_stls,
         "tcp_offset": data.get("tcp_offset", {"x": 0, "y": 0, "z": 65, "roll": 0, "pitch": 0, "yaw": 0}),
+        "active_tool_id": data.get("active_tool_id", "gripper_s3003_mgn7c"),
         "sim_home_offsets": get_sim_home_offsets(),
         "has_custom_sim_home": isinstance(data.get("sim_home_offsets"), list) and len(data["sim_home_offsets"]) >= 6,
         "workcell_objects": workcell_objs,
@@ -419,6 +422,7 @@ def _save_active_model_to_disk(extra_data: dict = None, model_id: str = None, mo
         "dh_table": get_dh_table_deg(),
         "link_offsets": get_link_offsets(),
         "tcp_offset": existing.get("tcp_offset", {"x": 0, "y": 0, "z": 65, "roll": 0, "pitch": 0, "yaw": 0}),
+        "active_tool_id": existing.get("active_tool_id", "gripper_s3003_mgn7c"),
         "workcell_objects": existing.get("workcell_objects", []),
         "waypoints": existing.get("waypoints", []),
         "saved_trajectories": existing.get("saved_trajectories", [])
@@ -1487,6 +1491,85 @@ def delete_all_saved_stls():
     offsets = reset_link_offsets()
     _save_active_model_to_disk(model_id=active_id)
     return {"success": True, "link_offsets": offsets}
+
+
+@app.get("/api/tools")
+def list_tools_library():
+    lib_file = TOOLS_DIR / "library.json"
+    tools = []
+    if lib_file.exists():
+        try:
+            data = json.loads(lib_file.read_text(encoding="utf-8"))
+            tools = data.get("tools", []) if isinstance(data, dict) else []
+        except Exception:
+            tools = []
+    return {"success": True, "tools": tools}
+
+
+@app.get("/api/tools/{tool_id}/stl/{filename}")
+def get_tool_stl_file(tool_id: str, filename: str):
+    safe_id = _validate_model_id(tool_id)
+    safe_name = Path(filename).name
+    stl_path = (TOOLS_DIR / safe_id / safe_name).resolve()
+    try:
+        stl_path.relative_to(TOOLS_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid tool STL path")
+    if not stl_path.exists():
+        raise HTTPException(status_code=404, detail="Tool STL not found")
+    return FileResponse(str(stl_path), media_type="application/octet-stream", filename=safe_name)
+
+
+class SelectToolRequest(BaseModel):
+    tool_id: str
+
+
+@app.post("/api/tools/select")
+def select_active_tool(req: SelectToolRequest):
+    lib_file = TOOLS_DIR / "library.json"
+    tools = []
+    if lib_file.exists():
+        try:
+            data = json.loads(lib_file.read_text(encoding="utf-8"))
+            tools = data.get("tools", []) if isinstance(data, dict) else []
+        except Exception:
+            tools = []
+    matched = next((t for t in tools if t.get("id") == req.tool_id), None)
+    if not matched:
+        raise HTTPException(status_code=404, detail=f"Tool '{req.tool_id}' not found")
+    tcp = matched.get("tcp_offset")
+    with runtime_lock:
+        extra = {"active_tool_id": req.tool_id}
+        if isinstance(tcp, dict):
+            extra["tcp_offset"] = tcp
+        _save_active_model_to_disk(extra_data=extra)
+    return {"success": True, "tool": matched}
+
+
+class UpdateToolMountRequest(BaseModel):
+    tool_id: str
+    mount_offset: dict
+    tcp_offset: dict | None = None
+
+
+@app.post("/api/tools/update_mount")
+def update_tool_mount_offset(req: UpdateToolMountRequest):
+    lib_file = TOOLS_DIR / "library.json"
+    if not lib_file.exists():
+        raise HTTPException(status_code=404, detail="Tool library not found")
+    data = json.loads(lib_file.read_text(encoding="utf-8"))
+    tools = data.get("tools", []) if isinstance(data, dict) else []
+    matched = next((t for t in tools if t.get("id") == req.tool_id), None)
+    if not matched:
+        raise HTTPException(status_code=404, detail=f"Tool '{req.tool_id}' not found")
+    matched["mount_offset"] = req.mount_offset
+    if isinstance(req.tcp_offset, dict):
+        matched["tcp_offset"] = req.tcp_offset
+    lib_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if isinstance(req.tcp_offset, dict):
+        with runtime_lock:
+            _save_active_model_to_disk(extra_data={"active_tool_id": req.tool_id, "tcp_offset": req.tcp_offset})
+    return {"success": True, "tool": matched}
 
 
 @app.get("/api/motor_settings")

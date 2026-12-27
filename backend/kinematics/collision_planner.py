@@ -179,6 +179,61 @@ def _points_to_obb_dist(pts_arr: np.ndarray, obs: dict) -> np.ndarray:
     return np.linalg.norm(outside, axis=1)
 
 
+def _segment_to_segment_dist(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray) -> float:
+    """Exact minimum Euclidean distance between two 3D line segments [a0, a1] and [b0, b1]."""
+    u = a1 - a0
+    v = b1 - b0
+    w = a0 - b0
+    a = float(np.dot(u, u))
+    b = float(np.dot(u, v))
+    c = float(np.dot(v, v))
+    d = float(np.dot(u, w))
+    e = float(np.dot(v, w))
+    D = a * c - b * b
+    eps = 1e-8
+
+    if D < eps:
+        sN, sD = 0.0, 1.0
+        tN, tD = e, c
+    else:
+        sN = (b * e - c * d)
+        tN = (a * e - b * d)
+        sD = D
+        tD = D
+        if sN < 0.0:
+            sN = 0.0
+            tN = e
+            tD = c
+        elif sN > sD:
+            sN = sD
+            tN = e + b
+            tD = c
+
+    if tN < 0.0:
+        tN = 0.0
+        if -d < 0.0:
+            sN = 0.0
+        elif -d > a:
+            sN = sD
+        else:
+            sN = -d
+            sD = a
+    elif tN > tD:
+        tN = tD
+        if (-d + b) < 0.0:
+            sN = 0.0
+        elif (-d + b) > a:
+            sN = sD
+        else:
+            sN = (-d + b)
+            sD = a
+
+    sc = 0.0 if abs(sN) < eps else (sN / sD if sD > eps else 0.0)
+    tc = 0.0 if abs(tN) < eps else (tN / tD if tD > eps else 0.0)
+    diff = w + (sc * u) - (tc * v)
+    return float(np.linalg.norm(diff))
+
+
 def check_configuration_collision(
     joints_deg: list[float],
     dh_table: list[dict],
@@ -191,8 +246,10 @@ def check_configuration_collision(
     collect_details: bool = True,
 ) -> dict:
     """
-    Checks a single joint configuration and returns detailed collision diagnostics
-    including minimum clearance (mm) and exact colliding links/obstacles.
+    Checks a single joint configuration for:
+    1. Ground floor collision (all moving links + mounted tool envelope)
+    2. Whole-body self-collision (non-adjacent links & mounted tool vs base/shoulder/upper-arm/elbow)
+    3. Workcell obstacle collisions (OBB, Cylinder, STL voxel AABBs)
     """
     pts = compute_skeleton_points(joints_deg, dh_table, tcp_offset, sim_home_offsets)
     pts_arr, rad_arr, link_arr = _sample_link_segments(pts, link_radii)
@@ -203,14 +260,20 @@ def check_configuration_collision(
     floor_collision = False
     hits: list[dict] = []
 
-    # 1. Floor check from J2 onwards (skip base/shoulder sitting on floor)
+    def _get_r(idx: int) -> float:
+        if link_radii and idx < len(link_radii):
+            return float(link_radii[idx])
+        return DEFAULT_LINK_RADII[idx] if idx < len(DEFAULT_LINK_RADII) else 28.0
+
+    # 1. Floor check across moving joints AND mounted tool envelope (Z - effective_radius >= floor_z_mm)
     for k in range(2, len(pts)):
-        clr = float(pts[k][2] - floor_z_mm)
+        link_idx = min(k, 7)
+        eff_r = _get_r(link_idx) * (0.75 if link_idx == 7 else 0.45)
+        clr = float(pts[k][2] - eff_r - floor_z_mm)
         if clr < min_clearance:
             min_clearance = clr
         if clr < 0.0:
             floor_collision = True
-            link_idx = min(k, 7)
             colliding_links.add(link_idx)
             colliding_obstacles.add("Sàn máy (Z)")
             if collect_details:
@@ -222,29 +285,69 @@ def check_configuration_collision(
                     "clearance_mm": round(clr, 1),
                 })
 
-    # 1b. Self-collision check: Wrist/Flange/TCP (pts[5..7]) against Base Column (P0 -> P1)
-    p0_base = pts[0]
-    p1_shoulder = pts[1]
-    base_h = max(30.0, float(p1_shoulder[2]))
-    base_col_r = float(link_radii[0]) if (link_radii and len(link_radii) > 0) else 38.0
-    for k in range(5, len(pts)):
-        pk = pts[k]
-        if pk[2] <= base_h + 18.0:
-            radial_d = float(np.hypot(pk[0] - p0_base[0], pk[1] - p0_base[1]))
-            distal_r = float(link_radii[min(k, len(link_radii) - 1)]) if link_radii else 22.0
-            self_clr = radial_d - (base_col_r + distal_r * 0.65)
+    # Also check midpoint of Tool (P6 -> P_tcp) against floor
+    if len(pts) >= 8:
+        p_tool_mid = 0.5 * (pts[6] + pts[7])
+        tool_clr = float(p_tool_mid[2] - _get_r(7) * 0.75 - floor_z_mm)
+        if tool_clr < min_clearance:
+            min_clearance = tool_clr
+        if tool_clr < 0.0:
+            floor_collision = True
+            colliding_links.add(7)
+            colliding_obstacles.add("Sàn máy (Z)")
+            if collect_details:
+                hits.append({
+                    "link": 7,
+                    "link_name": LINK_NAMES[7],
+                    "obstacle": "Sàn máy (Z)",
+                    "point": [round(float(v), 1) for v in p_tool_mid],
+                    "clearance_mm": round(tool_clr, 1),
+                })
+
+    # 1b. Whole-body self-collision check (Capsule-to-Capsule across non-adjacent links + Tool)
+    # Segment k connects pts[k] -> pts[k+1] (k=0..6: 0=Base, 1=Shoulder, 2=UpperArm, 3=Elbow, 4=Forearm, 5=Wrist, 6=Tool)
+    n_segs = len(pts) - 1
+    seg_link_map = (0, 1, 2, 3, 4, 5, 7)
+    for sa in range(0, n_segs):
+        a0, a1 = pts[sa], pts[sa + 1]
+        if float(np.linalg.norm(a1 - a0)) < 2.0 and sa > 0:
+            continue
+        la = seg_link_map[min(sa, len(seg_link_map) - 1)]
+        ra = _get_r(la)
+        for sb in range(sa + 2, n_segs):
+            # Skip (1, 3) if Shoulder->UpperArm->Elbow is a tight mechanical hinge
+            if sa == 1 and sb == 3:
+                continue
+            b0, b1 = pts[sb], pts[sb + 1]
+            sb_len = float(np.linalg.norm(b1 - b0))
+            if sb_len < 2.0:
+                continue
+            # When checking Mounted Tool (sb==6) against Forearm (sa==4):
+            # - If sb_len <= 35 mm (no long tool mounted, only flange center offset), skip to avoid false alarm on J5/J6 wrist!
+            # - Otherwise, trim past the 35 mm J6 flange collar so only the protruding tool body/tips are checked.
+            if sa == 4 and sb == 6:
+                if sb_len <= 35.0:
+                    continue
+                b0 = b0 + (35.0 / sb_len) * (b1 - b0)
+            lb = seg_link_map[min(sb, len(seg_link_map) - 1)]
+            rb = _get_r(lb)
+            dist = _segment_to_segment_dist(a0, a1, b0, b1)
+            # 0.78 factor avoids false positives on tight nested hinges while catching real physical overlap
+            req_dist = 0.78 * (ra + rb)
+            self_clr = dist - req_dist
             if self_clr < min_clearance:
                 min_clearance = self_clr
             if self_clr < 0.0:
-                link_idx = min(k, 7)
-                colliding_links.add(link_idx)
-                colliding_obstacles.add("Thân Đế Robot (Tự va chạm)")
+                colliding_links.add(la)
+                colliding_links.add(lb)
+                pair_label = f"Tự va chạm: {LINK_NAMES[lb]} ↔ {LINK_NAMES[la]}"
+                colliding_obstacles.add(pair_label)
                 if collect_details:
                     hits.append({
-                        "link": link_idx,
-                        "link_name": LINK_NAMES[link_idx] if link_idx < len(LINK_NAMES) else f"Link {link_idx}",
-                        "obstacle": "Thân Đế Robot (Tự va chạm)",
-                        "point": [round(float(v), 1) for v in pk],
+                        "link": lb,
+                        "link_name": LINK_NAMES[lb],
+                        "obstacle": pair_label,
+                        "point": [round(float(v), 1) for v in 0.5 * (b0 + b1)],
                         "clearance_mm": round(self_clr, 1),
                     })
 

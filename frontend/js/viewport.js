@@ -51,6 +51,11 @@ class Viewport3D {
     this.raycaster = new THREE.Raycaster();
     this.pointerDownPos = new THREE.Vector2();
     this.isGizmoDragging = false;
+    this.gizmoAxisConstraint = 'free';
+    this.cadMateMode = false;
+    this.cadMateType = 'mate'; // 'mate' | 'flush' | 'concentric' | 'point'
+    this.onCadMatePick = null;
+    this.onCadMateHover = null;
     this.pickableObjects = [];
     this.onPartSelected3D = null;
 
@@ -750,57 +755,56 @@ class Viewport3D {
     };
 
     const startTri = hit.faceIndex ?? 0;
+    const adj = this._getGeometryLocalAdjacency(geom);
+    const lA = new THREE.Vector3(), lB = new THREE.Vector3(), lC = new THREE.Vector3();
+    const loadLocalTri = (t) => {
+      const i0 = getIdx(t, 0), i1 = getIdx(t, 1), i2 = getIdx(t, 2);
+      lA.fromBufferAttribute(pos, i0);
+      lB.fromBufferAttribute(pos, i1);
+      lC.fromBufferAttribute(pos, i2);
+    };
+    const getLocalNormal = (t, out) => {
+      const o = t * 3;
+      return out.set(adj.normals[o], adj.normals[o + 1], adj.normals[o + 2]);
+    };
+
+    loadLocalTri(startTri);
+    const refLocalN = new THREE.Vector3();
+    getLocalNormal(startTri, refLocalN);
+    const refLocalD = refLocalN.dot(lA);
     const startArea = loadTri(startTri);
     const refNormal = nrm.clone();
-    const refD = refNormal.dot(vA);
 
     let selectedTris = [startTri];
     let isCurved = false;
 
-    if (triCount <= 20000) {
-      // Collect all coplanar triangles sharing normal & plane, then BFS connected patch via quantized vertices
-      const coplanar = [];
-      const coplanarSet = new Set();
-      const vKey = (v) => `${Math.round(v.x * 10)},${Math.round(v.y * 10)},${Math.round(v.z * 10)}`;
-      const vertToTris = new Map();
-
-      for (let t = 0; t < triCount; t++) {
-        const area = loadTri(t);
-        if (area < 1e-6) continue;
-        if (nrm.dot(refNormal) > 0.998 && Math.abs(nrm.dot(vA) - refD) < 0.35 && Math.abs(refNormal.dot(vA) - refD) < 0.35) {
-          coplanar.push(t);
-          coplanarSet.add(t);
-          const ks = [vKey(vA), vKey(vB), vKey(vC)];
-          for (const k of ks) {
-            let list = vertToTris.get(k);
-            if (!list) { list = []; vertToTris.set(k, list); }
-            list.push(t);
-          }
-        }
-      }
-
-      if (coplanarSet.has(startTri)) {
-        const visited = new Set([startTri]);
-        const queue = [startTri];
-        let qIdx = 0;
-        while (qIdx < queue.length && visited.size < 4000) {
-          const cur = queue[qIdx++];
-          loadTri(cur);
-          const ks = [vKey(vA), vKey(vB), vKey(vC)];
-          for (const k of ks) {
-            const nbrs = vertToTris.get(k);
-            if (!nbrs) continue;
-            for (const nt of nbrs) {
-              if (!visited.has(nt)) {
+    if (adj && triCount <= 200000) {
+      const visited = new Set([startTri]);
+      const queue = [startTri];
+      const nbrN = new THREE.Vector3();
+      let qIdx = 0;
+      while (qIdx < queue.length && queue.length < 6000) {
+        const cur = queue[qIdx++];
+        loadLocalTri(cur);
+        const ks = [adj.vKey(lA), adj.vKey(lB), adj.vKey(lC)];
+        for (const k of ks) {
+          const nbrs = adj.vertToTris.get(k);
+          if (!nbrs) continue;
+          for (const nt of nbrs) {
+            if (visited.has(nt)) continue;
+            getLocalNormal(nt, nbrN);
+            if (nbrN.dot(refLocalN) > 0.996) {
+              loadLocalTri(nt);
+              if (Math.abs(refLocalN.dot(lA) - refLocalD) < 0.35) {
                 visited.add(nt);
                 queue.push(nt);
               }
             }
           }
         }
-        selectedTris = queue;
       }
-      if (selectedTris.length === 1 && startArea < 120 && triCount > 24) {
+      selectedTris = queue;
+      if (selectedTris.length <= 2 && startArea < 120 && triCount > 24) {
         isCurved = true;
       }
     }
@@ -943,8 +947,293 @@ class Viewport3D {
       const m = new THREE.Mesh(geo, mat);
       m.renderOrder = 995;
       g.add(m);
+      if (this.cadMateMode && entity.normal && entity.centroid) {
+        const tip = entity.centroid.clone().addScaledVector(entity.normal, 26);
+        g.add(this._mkLine(entity.centroid, tip, colorHex, false));
+        g.add(this._mkDot(entity.centroid, colorHex, 3.2));
+      }
+    } else if (entity.kind === 'axis' && entity.origin && entity.axis) {
+      if (entity.triPositions) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(entity.triPositions, 3));
+        geo.computeVertexNormals();
+        const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+          color: colorHex, transparent: true, opacity: opacity * 0.85,
+          side: THREE.DoubleSide, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+        }));
+        m.renderOrder = 995;
+        g.add(m);
+      }
+      const pA = entity.origin.clone().addScaledVector(entity.axis, -45);
+      const pB = entity.origin.clone().addScaledVector(entity.axis, 45);
+      const line = this._mkLine(pA, pB, colorHex, true, 1.0);
+      g.add(line, this._mkDot(entity.origin, colorHex, 3.8));
     }
     return g;
+  }
+
+  setCadMateMode(enabled, mateType = null) {
+    this.cadMateMode = !!enabled;
+    if (mateType) this.cadMateType = mateType;
+    this._clearGroup(this.measureHoverGroup);
+    this._clearGroup(this.measurePendingGroup);
+    this._measureLastHoverKey = '';
+    this.canvas.style.cursor = (this.cadMateMode || this.measureMode) ? 'crosshair' : 'default';
+  }
+
+  setCadMatePendingHighlight(entity) {
+    this._clearGroup(this.measurePendingGroup);
+    if (entity) {
+      this.measurePendingGroup.add(this._buildEntityHighlight(entity, 0xfbbf24, 0.36));
+    }
+  }
+
+  _getGeometryLocalAdjacency(geom) {
+    if (!geom || !geom.attributes?.position) return null;
+    if (geom._cadLocalAdj) return geom._cadLocalAdj;
+
+    const pos = geom.attributes.position;
+    const index = geom.index;
+    const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+    if (triCount > 200000) return null;
+    const getIdx = (t, k) => index ? index.getX(t * 3 + k) : (t * 3 + k);
+
+    const vKey = (v) => `${Math.round(v.x * 20)},${Math.round(v.y * 20)},${Math.round(v.z * 20)}`;
+    const vertToTris = new Map();
+    const normals = new Float32Array(triCount * 3);
+
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), n = new THREE.Vector3();
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = getIdx(t, 0), i1 = getIdx(t, 1), i2 = getIdx(t, 2);
+      a.fromBufferAttribute(pos, i0);
+      b.fromBufferAttribute(pos, i1);
+      c.fromBufferAttribute(pos, i2);
+      e1.subVectors(b, a);
+      e2.subVectors(c, a);
+      n.crossVectors(e1, e2);
+      if (n.lengthSq() > 1e-14) n.normalize();
+      const o = t * 3;
+      normals[o] = n.x; normals[o + 1] = n.y; normals[o + 2] = n.z;
+
+      const ks = [vKey(a), vKey(b), vKey(c)];
+      for (const k of ks) {
+        let arr = vertToTris.get(k);
+        if (!arr) { arr = []; vertToTris.set(k, arr); }
+        arr.push(t);
+      }
+    }
+
+    geom._cadLocalAdj = { vertToTris, normals, vKey, triCount };
+    return geom._cadLocalAdj;
+  }
+
+  _extractCylinderAxisCandidate(hit) {
+    const face = this._extractFaceCandidate(hit);
+    const mesh = hit.object;
+    const geom = mesh?.geometry;
+    if (!geom || !geom.attributes?.position || !hit.face) return null;
+
+    // If it's a flat face (e.g. flange/circle face), its normal is the axis and bbox center is circle center
+    if (face && !face.isCurved && face.triCount > 0) {
+      let origin = face.centroid.clone();
+      if (face.triPositions && face.triPositions.length >= 9) {
+        const bb = new THREE.Box3();
+        const tp = face.triPositions;
+        const tmp = new THREE.Vector3();
+        for (let i = 0; i < tp.length; i += 3) {
+          tmp.set(tp[i], tp[i + 1], tp[i + 2]);
+          bb.expandByPoint(tmp);
+        }
+        if (!bb.isEmpty()) bb.getCenter(origin);
+      }
+      return {
+        kind: 'axis',
+        axis: face.normal.clone().normalize(),
+        origin,
+        triPositions: face.triPositions,
+        object: mesh,
+        isFlatFaceAxis: true,
+        key: `axis_flat_${face.key}`
+      };
+    }
+
+    // Curved surface (cylinder/bore): BFS in cached local space & fit exact cylinder axis + center
+    mesh.updateMatrixWorld(true);
+    const mW = mesh.matrixWorld;
+    const pos = geom.attributes.position;
+    const index = geom.index;
+    const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+    const getIdx = (t, k) => index ? index.getX(t * 3 + k) : (t * 3 + k);
+    const adj = this._getGeometryLocalAdjacency(geom);
+    if (!adj) return null;
+
+    const lA = new THREE.Vector3(), lB = new THREE.Vector3(), lC = new THREE.Vector3();
+    const loadLocalTri = (t) => {
+      lA.fromBufferAttribute(pos, getIdx(t, 0));
+      lB.fromBufferAttribute(pos, getIdx(t, 1));
+      lC.fromBufferAttribute(pos, getIdx(t, 2));
+    };
+    const getLocalNormal = (t) => {
+      const o = t * 3;
+      return new THREE.Vector3(adj.normals[o], adj.normals[o + 1], adj.normals[o + 2]);
+    };
+
+    const startTri = hit.faceIndex ?? 0;
+    loadLocalTri(startTri);
+    const refN = getLocalNormal(startTri);
+    const selectedTris = [startTri];
+    const normals = [refN.clone()];
+    const centers = [lA.clone().add(lB).add(lC).divideScalar(3)];
+
+    const visited = new Set([startTri]);
+    const queue = [startTri];
+    let qIdx = 0;
+    while (qIdx < queue.length && selectedTris.length < 800) {
+      const cur = queue[qIdx++];
+      loadLocalTri(cur);
+      const curN = getLocalNormal(cur);
+      const ks = [adj.vKey(lA), adj.vKey(lB), adj.vKey(lC)];
+      for (const k of ks) {
+        const nbList = adj.vertToTris.get(k);
+        if (!nbList) continue;
+        for (const nb of nbList) {
+          if (visited.has(nb)) continue;
+          const nbN = getLocalNormal(nb);
+          const dot = curN.dot(nbN);
+          if (dot > 0.72) {
+            visited.add(nb);
+            queue.push(nb);
+            selectedTris.push(nb);
+            normals.push(nbN);
+            loadLocalTri(nb);
+            centers.push(lA.clone().add(lB).add(lC).divideScalar(3));
+          }
+        }
+      }
+    }
+
+    // Best cross-product pair gives cylinder axis in local space
+    let bestAxis = null;
+    let bestCrossLen = 0.04;
+    for (let i = 0; i < Math.min(normals.length, 40); i++) {
+      for (let j = i + 1; j < normals.length; j++) {
+        const c = new THREE.Vector3().crossVectors(normals[i], normals[j]);
+        const l = c.length();
+        if (l > bestCrossLen) {
+          bestCrossLen = l;
+          bestAxis = c.normalize();
+        }
+      }
+      if (bestCrossLen > 0.85) break;
+    }
+
+    if (!bestAxis) {
+      const nW = refN.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(mW)).normalize();
+      return {
+        kind: 'axis',
+        axis: nW,
+        origin: hit.point.clone(),
+        triPositions: face?.triPositions || null,
+        object: mesh,
+        key: `axis_pt_${mesh.uuid}_${Math.round(hit.point.x)}_${Math.round(hit.point.y)}_${Math.round(hit.point.z)}`
+      };
+    }
+
+    // Fit true cylinder center in plane perpendicular to bestAxis via radial normal intersections
+    const radialLines = [];
+    let axialSum = 0;
+    for (let i = 0; i < centers.length; i++) {
+      const c = centers[i];
+      axialSum += c.dot(bestAxis);
+      const nPerp = normals[i].clone().addScaledVector(bestAxis, -normals[i].dot(bestAxis));
+      if (nPerp.lengthSq() < 0.25) continue;
+      nPerp.normalize();
+      const cPerp = c.clone().addScaledVector(bestAxis, -c.dot(bestAxis));
+      radialLines.push({ p: cPerp, d: nPerp });
+    }
+
+    const fitCenterPerp = new THREE.Vector3();
+    let fitCount = 0;
+    const stride = Math.max(1, Math.floor(radialLines.length / 24));
+    for (let i = 0; i < radialLines.length; i += stride) {
+      for (let j = i + stride; j < radialLines.length; j += stride) {
+        const L1 = radialLines[i], L2 = radialLines[j];
+        const b = L1.d.dot(L2.d);
+        const denom = 1 - b * b;
+        if (denom < 0.12) continue; // nearly parallel
+        const w0 = L1.p.clone().sub(L2.p);
+        const d = L1.d.dot(w0);
+        const e = L2.d.dot(w0);
+        const s = (b * e - d) / denom;
+        if (Math.abs(s) > 300) continue; // reject degenerate
+        fitCenterPerp.add(L1.p.clone().addScaledVector(L1.d, s));
+        fitCount++;
+      }
+    }
+
+    let localOrigin;
+    if (fitCount > 0) {
+      fitCenterPerp.divideScalar(fitCount);
+      const avgAxial = axialSum / centers.length;
+      localOrigin = fitCenterPerp.addScaledVector(bestAxis, avgAxial);
+    } else {
+      localOrigin = new THREE.Vector3();
+      centers.forEach(c => localOrigin.add(c));
+      localOrigin.divideScalar(centers.length);
+    }
+
+    const worldAxis = bestAxis.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(mW)).normalize();
+    const worldOrigin = localOrigin.clone().applyMatrix4(mW);
+
+    const triPositions = new Float32Array(selectedTris.length * 9);
+    const vW = new THREE.Vector3();
+    for (let i = 0; i < selectedTris.length; i++) {
+      loadLocalTri(selectedTris[i]);
+      const off = i * 9;
+      vW.copy(lA).applyMatrix4(mW); triPositions[off] = vW.x; triPositions[off + 1] = vW.y; triPositions[off + 2] = vW.z;
+      vW.copy(lB).applyMatrix4(mW); triPositions[off + 3] = vW.x; triPositions[off + 4] = vW.y; triPositions[off + 5] = vW.z;
+      vW.copy(lC).applyMatrix4(mW); triPositions[off + 6] = vW.x; triPositions[off + 7] = vW.y; triPositions[off + 8] = vW.z;
+    }
+
+    return {
+      kind: 'axis',
+      axis: worldAxis,
+      origin: worldOrigin,
+      triPositions,
+      object: mesh,
+      key: `axis_cyl_${mesh.uuid}_${Math.round(worldOrigin.x * 2)}_${Math.round(worldOrigin.y * 2)}_${Math.round(worldOrigin.z * 2)}`
+    };
+  }
+
+  _pickCadMateEntity(mouseNDC) {
+    this.raycaster.setFromCamera(mouseNDC, this.camera);
+    const visiblePickables = (this.pickableObjects || []).filter(o => o && o.visible !== false);
+    const intersects = visiblePickables.length > 0 ? this.raycaster.intersectObjects(visiblePickables, true) : [];
+    const hit = intersects.find(h => h.face && this._isMeasurableMesh(h.object));
+    if (!hit) return null;
+
+    if (this.cadMateType === 'concentric') {
+      return this._extractCylinderAxisCandidate(hit);
+    }
+    if (this.cadMateType === 'point') {
+      const camDist = this.camera.position.distanceTo(hit.point);
+      const v = this._extractVertexCandidate(hit, Math.max(6, camDist * 0.018));
+      const ent = v || {
+        kind: 'point',
+        snapped: false,
+        point: hit.point.clone(),
+        key: `mate_pt_${hit.object.uuid}_${Math.round(hit.point.x)}_${Math.round(hit.point.y)}_${Math.round(hit.point.z)}`
+      };
+      ent.object = hit.object;
+      return ent;
+    }
+    // 'mate' or 'flush' -> planar face
+    const face = this._extractFaceCandidate(hit);
+    if (face) face.object = hit.object;
+    return face;
   }
 
   _mkDot(pos, colorHex = 0xfbbf24, radius = 3.6) {
@@ -1194,7 +1483,7 @@ class Viewport3D {
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      if (!this.measureMode || this.isGizmoDragging) return;
+      if ((!this.measureMode && !this.cadMateMode) || this.isGizmoDragging) return;
       const now = performance.now();
       if (now - this._lastHoverMoveAt < 32) return;
       this._lastHoverMoveAt = now;
@@ -1204,15 +1493,21 @@ class Viewport3D {
         ((e.clientX - rect.left) / rect.width) * 2 - 1,
         -((e.clientY - rect.top) / rect.height) * 2 + 1
       );
-      const ent = this._pickMeasureEntity(mouse, false);
+      const ent = this.cadMateMode
+        ? this._pickCadMateEntity(mouse)
+        : this._pickMeasureEntity(mouse, false);
       const key = ent ? ent.key : '';
       if (key !== this._measureLastHoverKey) {
         this._measureLastHoverKey = key;
         this._clearGroup(this.measureHoverGroup);
         if (ent) {
-          this.measureHoverGroup.add(this._buildEntityHighlight(ent, 0x00e5ff, 0.3));
+          this.measureHoverGroup.add(this._buildEntityHighlight(ent, this.cadMateMode ? 0x38bdf8 : 0x00e5ff, 0.32));
         }
-        this.onMeasureHover?.(ent);
+        if (this.cadMateMode) {
+          this.onCadMateHover?.(ent);
+        } else {
+          this.onMeasureHover?.(ent);
+        }
       }
     });
 
@@ -1228,6 +1523,12 @@ class Viewport3D {
         -((e.clientY - rect.top) / rect.height) * 2 + 1
       );
 
+      if (this.cadMateMode) {
+        const ent = this._pickCadMateEntity(mouse);
+        if (ent) this.onCadMatePick?.(ent);
+        return;
+      }
+
       if (this.measureMode) {
         const ent = this._pickMeasureEntity(mouse, true);
         if (ent) this.handleMeasureEntityClick(ent);
@@ -1242,6 +1543,12 @@ class Viewport3D {
         if (!hit.object || hit.object.visible === false) continue;
         let cur = hit.object;
         while (cur) {
+          if (cur.userData && cur.userData.targetType === 'mounted_tool') {
+            if (this.onPartSelected3D) {
+              this.onPartSelected3D({ type: 'mounted_tool', index: 0 });
+            }
+            return;
+          }
           if (cur.userData && cur.userData.linkIndex !== undefined) {
             if (this.onPartSelected3D) {
               this.onPartSelected3D({ type: 'robot_link', index: cur.userData.linkIndex });
@@ -1304,6 +1611,26 @@ class Viewport3D {
       this.gizmo.enabled = true;
       this.gizmo.attach(this.currentGizmoObject);
     }
+    this._applyGizmoAxisConstraint();
+  }
+
+  setGizmoAxisConstraint(constraint = 'free') {
+    this.gizmoAxisConstraint = constraint || 'free';
+    this._applyGizmoAxisConstraint();
+  }
+
+  _applyGizmoAxisConstraint() {
+    const c = this.gizmoAxisConstraint || 'free';
+    // Robotics (X, Y, Z) -> Three.js (X, Z, Y)
+    const sx = (c === 'free' || c === 'x' || c === 'xy' || c === 'xz');
+    const sy = (c === 'free' || c === 'z' || c === 'xz' || c === 'yz'); // Robotics Z
+    const sz = (c === 'free' || c === 'y' || c === 'xy' || c === 'yz'); // Robotics Y
+    [this.gizmo, this.rotateGizmo].forEach(g => {
+      if (!g) return;
+      g.showX = sx;
+      g.showY = sy;
+      g.showZ = sz;
+    });
   }
 
   setGizmoMode(mode) {

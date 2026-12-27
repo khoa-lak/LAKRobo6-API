@@ -67,6 +67,12 @@ def prepare_default_user_data(keep_test_data: bool = False):
     if motor_src.exists():
         shutil.copy2(motor_src, DATA_OUT / "motor_settings.json")
 
+    # Copy built-in Tool Library (library.json + tool STLs)
+    tools_src = USER_DATA_SRC / "tools"
+    if tools_src.exists():
+        shutil.copytree(tools_src, DATA_OUT / "tools")
+        print("[Prepare] Built-in Tool Library staged.")
+
     # Copy lakrobo6_default model (STLs + cleaned model.json)
     model_src = USER_DATA_SRC / "robot_models" / "lakrobo6_default"
     model_dst = DATA_OUT / "robot_models" / "lakrobo6_default"

@@ -58,6 +58,7 @@ class AppController {
     this.setupResizablePanels();
     this.setupCollapsibleCards();
     this.setupFKSliders();
+    const toolReadyPromise = this.setupToolLibraryAndControls();
     this.setupGripperControls();
     this.setupIKInputs();
     this.setupDHEditorControls();
@@ -73,11 +74,18 @@ class AppController {
     this.renderDHEditorTable();
     this.syncFromJoints([0, 0, 0, 0, 0, 0]);
 
-    // Auto-load active Robot Arm Model + motor settings from backend; only apply global sim_home_offset if model has no custom one
-    Promise.all([
+    // Auto-load active Robot Arm Model + motor settings AFTER Tool Library finishes loading
+    toolReadyPromise.then(() => Promise.all([
       Promise.resolve(this.stlManager.loadSavedProfileFromServer()),
       Promise.resolve(this.serialUI?.loadMotorSettingsFromBackend?.())
-    ]).then(([, cfg]) => {
+    ])).then(([, cfg]) => {
+      const homeBackoffs = cfg?.home_backoff_deg_axes || this.serialUI?.getMotorSettings?.()?.home_backoff_deg_axes;
+      if (Array.isArray(homeBackoffs) && homeBackoffs.length >= 6) {
+        this.robot.setHomeBackoffOffsets(homeBackoffs);
+        if (this.robot.joints.every(v => Math.abs(v) < 0.01)) {
+          this.syncFromJoints([...this.robot.homeBackoffOffsets]);
+        }
+      }
       if (this.robot.hasCustomSimHome) {
         this.syncFromJoints(this.robot.joints);
         this.serialUI?.logMessage?.('SYS', `Đã giữ Offset 3D riêng của model: [${this.robot.simHomeOffsets.join(', ')}]`);
@@ -94,6 +102,9 @@ class AppController {
 
   updatePickableObjects() {
     const objs = [...this.robot.meshHolders];
+    if (this.robot?.mountedToolGroup) {
+      objs.push(this.robot.mountedToolGroup);
+    }
     if (this.stlManager && this.stlManager.workcellObjects) {
       this.stlManager.workcellObjects.forEach(w => {
         if (w.mesh) objs.push(w.mesh);
@@ -158,6 +169,11 @@ class AppController {
       resizerRight.style.display = vis ? 'flex' : 'none';
       if (btnToggleRight) btnToggleRight.style.display = vis ? 'flex' : 'none';
     };
+
+    // Only show 3D OLP trajectory preview in Tab 2 (Control & OLP) — keep Model & DH viewport clean for assembly/measurement!
+    if (this.trajectoryManager?.previewGroup) {
+      this.trajectoryManager.previewGroup.visible = (targetWs === 'ws-control');
+    }
 
     if (targetWs === 'ws-assembly') {
       leftPanel.style.width = '325px';
@@ -227,6 +243,7 @@ class AppController {
 
     const triggerOpenFile = () => this.stlManager.promptOpenModelBundle();
     const triggerSaveCurrent = async () => {
+      await this.saveActiveToolMountOffset(false);
       const nameVal = document.getElementById('assembly-model-name')?.value?.trim() || this.stlManager.activeModelName;
       await this.stlManager.saveModelWithFolderLogic(nameVal, false);
     };
@@ -314,6 +331,10 @@ class AppController {
         e.preventDefault();
         this.redo();
       } else if (e.key === 'Escape') {
+        if (this.viewport.cadMateMode) {
+          this._closeCadMatePanel?.();
+          return;
+        }
         if (this.viewport.measureMode && this.viewport.cancelPendingMeasure()) {
           return;
         }
@@ -363,7 +384,10 @@ class AppController {
       dhTable: JSON.parse(JSON.stringify(this.robot.dhTable)),
       tcpOffset: JSON.parse(JSON.stringify(this.robot.tcpOffset)),
       joints: [...this.robot.joints],
-      workcellTransforms: wc
+      workcellTransforms: wc,
+      toolMountOffset: this.robot?.activeToolProfile?.mount_offset
+        ? JSON.parse(JSON.stringify(this.robot.activeToolProfile.mount_offset))
+        : null
     };
   }
 
@@ -393,8 +417,20 @@ class AppController {
     this.setupFKSliders();
     this.syncFromJoints(this.robot.joints);
 
+    if (snap.toolMountOffset && this.robot?.activeToolProfile) {
+      const mo = JSON.parse(JSON.stringify(snap.toolMountOffset));
+      this.robot.activeToolProfile.mount_offset = mo;
+      this.robot.updateMountedToolTransform?.(mo);
+      ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+        const el = document.getElementById(`tool-mo-${k}`);
+        if (el && mo[k] !== undefined) el.value = mo[k];
+      });
+    }
+
     if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex >= 0) {
       this.populateInspectorForPart(this.selectedPartIndex);
+    } else if (this.selectedTargetType === 'mounted_tool') {
+      this.populateInspectorForMountedTool();
     } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0 && objs[this.selectedPartIndex]) {
       this.selectWorkcellObject(this.selectedPartIndex);
     }
@@ -550,9 +586,69 @@ class AppController {
     }
     if (selection.type === 'robot_link') {
       this.selectRobotPart(selection.index);
+    } else if (selection.type === 'mounted_tool') {
+      this.selectMountedTool();
     } else if (selection.type === 'workcell') {
       this.selectWorkcellObject(selection.index);
     }
+  }
+
+  selectMountedTool() {
+    if (!this.robot?.mountedToolGroup || !this.robot.mountedToolGroup.visible) return;
+    this.selectedTargetType = 'mounted_tool';
+    this.selectedPartIndex = 7;
+    this.robot.selectPart(-1);
+    this.viewport.attachGizmoTo(this.robot.mountedToolGroup);
+
+    this.populateInspectorForMountedTool();
+    const moDetails = document.getElementById('tool-mount-details');
+    if (moDetails) moDetails.open = true;
+    const lockEl = document.getElementById('insp-gizmo-axis-lock') || document.getElementById('tool-gizmo-axis-lock');
+    if (lockEl) this.viewport?.setGizmoAxisConstraint?.(lockEl.value || 'free');
+    this.toast(`🔧 Đã chọn Tool "${this.robot?.activeToolProfile?.name || 'Tool'}" — kéo mũi tên / vòng xoay để dời vị trí trên mặt bích J6!`, 'info', 2500);
+  }
+
+  populateInspectorForMountedTool() {
+    const box = document.getElementById('part-inspector-box');
+    if (!box) return;
+    box.style.display = 'block';
+
+    const tool = this.robot?.activeToolProfile || {};
+    const mo = this.robot?._readMountedToolOffsetFromGroup?.() || tool.mount_offset || { dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0, scale: 1 };
+
+    document.getElementById('insp-part-badge').innerText = '🔧 TOOL TRÊN MẶT BÍCH J6';
+    document.getElementById('insp-part-title').innerText = tool.name || 'Tay gắp / Tool';
+    document.getElementById('insp-stl-filename').innerText = tool.body_stl ? `✅ ${tool.body_stl}` : '▫ Mô hình Tool 3D';
+    document.getElementById('insp-stl-filename').style.color = 'var(--success)';
+    const boundsLabel = document.getElementById('insp-stl-bounds');
+    if (boundsLabel) boundsLabel.innerText = 'Hệ tọa độ tương đối theo Mặt Bích J6';
+
+    const setDisp = (id, v) => { const el = document.getElementById(id); if (el) el.style.display = v; };
+    setDisp('insp-frame-switch-wrap', 'none');
+    setDisp('insp-alt-frame-readout', 'none');
+    setDisp('insp-default-size-section', 'none');
+    setDisp('insp-cad-options-row', 'none');
+    setDisp('insp-pivot-section', 'none');
+    setDisp('insp-rot-axis-row', 'none');
+    setDisp('insp-assembly-constraints', 'block');
+    setDisp('btn-insp-snap-dh', 'none');
+
+    const posLabel = document.getElementById('insp-pos-label');
+    if (posLabel) posLabel.innerText = 'Vị trí Tool trên Mặt Bích J6 (mm / °)';
+
+    document.getElementById('insp-pos-x').value = mo.dx ?? 0;
+    document.getElementById('insp-pos-y').value = mo.dy ?? 0;
+    document.getElementById('insp-pos-z').value = mo.dz ?? 0;
+    document.getElementById('insp-rot-x').value = mo.rx ?? 0;
+    document.getElementById('insp-rot-y').value = mo.ry ?? 0;
+    document.getElementById('insp-rot-z').value = mo.rz ?? 0;
+    const sc = Math.round((mo.scale ?? 1.0) * 100) / 100;
+    const sxEl = document.getElementById('insp-scale-x');
+    const syEl = document.getElementById('insp-scale-y');
+    const szEl = document.getElementById('insp-scale-z');
+    if (sxEl) sxEl.value = sc;
+    if (syEl) syEl.value = sc;
+    if (szEl) szEl.value = sc;
   }
 
   selectRobotPart(linkIndex) {
@@ -570,6 +666,8 @@ class AppController {
 
     // 3. Open & populate Floating Part Inspector
     this.populateInspectorForPart(linkIndex);
+    const lockEl = document.getElementById('insp-gizmo-axis-lock');
+    if (lockEl) this.viewport?.setGizmoAxisConstraint?.(lockEl.value || 'free');
     this.renderPartTreeList();
   }
 
@@ -610,6 +708,8 @@ class AppController {
     if (defSizeSec) defSizeSec.style.display = 'none';
     const frameWrap = document.getElementById('insp-frame-switch-wrap');
     if (frameWrap) frameWrap.style.display = 'none';
+    const asmWrap = document.getElementById('insp-assembly-constraints');
+    if (asmWrap) asmWrap.style.display = 'none';
     const altReadout = document.getElementById('insp-alt-frame-readout');
     if (altReadout) altReadout.style.display = 'none';
     const posLabel = document.getElementById('insp-pos-label');
@@ -699,6 +799,12 @@ class AppController {
     // Option 1: hiển thị theo Gốc Ref (0,0,0) hoặc Theo J trước (relative to linkIndex-1)
     const frameWrap = document.getElementById('insp-frame-switch-wrap');
     if (frameWrap) frameWrap.style.display = 'block';
+    const asmWrap = document.getElementById('insp-assembly-constraints');
+    if (asmWrap) asmWrap.style.display = 'block';
+    const btnSnapDhEl = document.getElementById('btn-insp-snap-dh');
+    if (btnSnapDhEl) btnSnapDhEl.style.display = '';
+    const rotRowEl = document.getElementById('insp-rot-axis-row');
+    if (rotRowEl) rotRowEl.style.display = 'flex';
     const cascadeWrap = document.getElementById('insp-cascade-wrap');
     if (cascadeWrap) cascadeWrap.style.display = (linkIndex < 6) ? 'flex' : 'none';
     const btnRef = document.getElementById('btn-insp-frame-ref');
@@ -898,6 +1004,16 @@ class AppController {
           pivot_rz: parseFloat(document.getElementById('insp-pivot-rz')?.value) || 0
         });
         this._updateAltFrameReadout();
+      } else if (this.selectedTargetType === 'mounted_tool') {
+        const mo = { dx: px, dy: py, dz: pz, rx, ry, rz, scale: sx };
+        if (this.robot?.activeToolProfile) {
+          this.robot.activeToolProfile.mount_offset = mo;
+        }
+        this.robot?.updateMountedToolTransform?.(mo);
+        ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+          const el = document.getElementById(`tool-mo-${k}`);
+          if (el) el.value = mo[k];
+        });
       } else if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
         const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
         if (obj && obj.mesh) {
@@ -1011,14 +1127,129 @@ class AppController {
       };
     }
 
+    const inspLock = document.getElementById('insp-gizmo-axis-lock');
+    if (inspLock) {
+      inspLock.addEventListener('change', (e) => {
+        this.viewport?.setGizmoAxisConstraint?.(e.target.value);
+      });
+    }
+    const btnMateConc = document.getElementById('btn-insp-mate-concentric');
+    if (btnMateConc) {
+      btnMateConc.onclick = () => {
+        if (this.selectedTargetType === 'mounted_tool') {
+          this.pushUndoState();
+          const mo = this.robot?.constrainToolConcentricFlange?.();
+          this.populateInspectorForMountedTool();
+          if (mo) ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+            const el = document.getElementById(`tool-mo-${k}`);
+            if (el) el.value = mo[k];
+          });
+          this.toast?.('🎯 Đã đưa gốc Tool về đồng tâm mặt bích J6', 'success', 1800);
+          return;
+        }
+        if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) return;
+        this.pushUndoState();
+        this.robot.constrainPartConcentricToJoint(this.selectedPartIndex);
+        this.populateInspectorForPart(this.selectedPartIndex);
+        this.toast?.(`🎯 Đã căn đồng tâm Part ${this.selectedPartIndex} theo trục khớp J${this.selectedPartIndex}`, 'success', 1800);
+      };
+    }
+    const btnMateParent = document.getElementById('btn-insp-mate-parent');
+    if (btnMateParent) {
+      btnMateParent.onclick = () => {
+        if (this.selectedTargetType === 'mounted_tool') {
+          this.pushUndoState();
+          const mo = this.robot?.constrainToolFlushToFlange?.('z', 1);
+          this.populateInspectorForMountedTool();
+          if (mo) ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+            const el = document.getElementById(`tool-mo-${k}`);
+            if (el) el.value = mo[k];
+          });
+          this.toast?.('📐 Đã áp sát Tool khít mặt bích J6', 'success', 1800);
+          return;
+        }
+        if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) return;
+        this.pushUndoState();
+        this.robot.constrainPartMateToParent(this.selectedPartIndex);
+        this.populateInspectorForPart(this.selectedPartIndex);
+        this.toast?.(
+          this.selectedPartIndex === 0
+            ? '🧲 Đã áp đáy Part 0 (Đế) sát mặt sàn Z = 0'
+            : `🧲 Đã nối tiếp mặt Part ${this.selectedPartIndex} sát Part ${this.selectedPartIndex - 1}`,
+          'success', 1800
+        );
+      };
+    }
+    ['x', 'y', 'z'].forEach(ax => {
+      const btnRot = document.getElementById(`btn-insp-rot90-${ax}`);
+      if (btnRot) {
+        btnRot.onclick = () => {
+          if (this.selectedTargetType === 'mounted_tool') {
+            this.pushUndoState();
+            const mo = this.robot?.rotateToolStep90?.(ax, 1);
+            this.populateInspectorForMountedTool();
+            if (mo) ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+              const el = document.getElementById(`tool-mo-${k}`);
+              if (el) el.value = mo[k];
+            });
+            return;
+          }
+          if (this.selectedTargetType !== 'robot_link' || this.selectedPartIndex < 0) return;
+          this.pushUndoState();
+          this.robot.rotatePartStep90(this.selectedPartIndex, ax, 1);
+          this.populateInspectorForPart(this.selectedPartIndex);
+        };
+      }
+    });
+
     document.getElementById('btn-insp-save-part').onclick = async () => {
       applyInspectorInputsLive();
+      if (this.selectedTargetType === 'mounted_tool') {
+        document.getElementById('btn-save-tool-mount')?.click();
+        return;
+      }
       await this.saveOffsetsToServer(true);
     };
   }
 
+  async saveActiveToolMountOffset(showNotice = false, { syncTcpFromTip = false } = {}) {
+    const tool = this.robot?.activeToolProfile;
+    if (!tool || tool.id === 'none') return;
+    const mo = this.robot?._readMountedToolOffsetFromGroup?.() || tool.mount_offset;
+    if (!mo) return;
+    tool.mount_offset = mo;
+    const syncedTcp = syncTcpFromTip ? this.robot?.syncTcpToMountedToolTip?.() : null;
+    if (syncedTcp) {
+      tool.tcp_offset = syncedTcp;
+      this.syncTCPInputsFromModel?.();
+      this.syncFromJoints?.(this.robot.joints);
+      this.trajectoryManager?.renderTrajectoryPreview3D?.();
+    }
+    const curTcp = this.robot?.tcpOffset ? JSON.parse(JSON.stringify(this.robot.tcpOffset)) : (tool.tcp_offset || null);
+    if (curTcp) tool.tcp_offset = curTcp;
+    const libItem = Array.isArray(this.toolLibrary) ? this.toolLibrary.find(t => t.id === tool.id) : null;
+    if (libItem) {
+      libItem.mount_offset = JSON.parse(JSON.stringify(mo));
+      if (curTcp) libItem.tcp_offset = JSON.parse(JSON.stringify(curTcp));
+    }
+    try {
+      const res = await fetch('/api/tools/update_mount', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool_id: tool.id, mount_offset: mo, tcp_offset: curTcp })
+      });
+      const data = await res.json();
+      if (showNotice && data?.success) {
+        this.toast(`💾 Đã lưu vị trí gắn Tool "${tool.name}"!`, 'success', 2400);
+      }
+    } catch (e) {
+      if (showNotice) this.toast('Lỗi lưu vị trí Tool: ' + e.message, 'error');
+    }
+  }
+
   async saveOffsetsToServer(showNotice = true) {
     try {
+      await this.saveActiveToolMountOffset(false);
       const workcellPayload = this.stlManager ? this.stlManager.getWorkcellPayload() : [];
       const res = await fetch('/api/dh_config', {
         method: 'POST',
@@ -1491,7 +1722,21 @@ class AppController {
 
     // Do NOT overwrite per-model simHomeOffsets here — applyLoadedProfileToScene manages it.
 
-    document.getElementById('btn-home-robot').onclick = () => {
+    document.getElementById('btn-home-robot').onclick = async () => {
+      const homeTarget = (Array.isArray(this.robot?.homeBackoffOffsets) && this.robot.homeBackoffOffsets.length >= 6)
+        ? [...this.robot.homeBackoffOffsets]
+        : [0, 0, 0, 0, 0, 0];
+      const colCheck = await this.checkCurrentAndHomeCollisions(homeTarget);
+      if (colCheck?.home?.colliding) {
+        const msg = (colCheck.home.colliding_obstacles || []).join(', ');
+        const proceed = confirm(
+          `⚠️ CẢNH BÁO VA CHẠM KHI VỀ HOME [0°,0°,0°,0°,0°,0°]:\n` +
+          `${msg} (khoảng hở ${colCheck.home.min_clearance_mm} mm).\n\n` +
+          `Gợi ý: Đặt góc "Bù Home (°)" trong Tab 3 cho J2/J3/J5 để tay gắp tránh va chạm khi Home.\n` +
+          `Bạn vẫn muốn đưa robot về [0..0] chứ?`
+        );
+        if (!proceed) return;
+      }
       const chkSyncHw = document.getElementById('chk-sync-hw-jog');
       if (window.serialUI && window.serialUI.isConnected && chkSyncHw && chkSyncHw.checked) {
         if (window.serialUI.estopActive) {
@@ -1499,11 +1744,10 @@ class AppController {
           return;
         }
         this.pushUndoState();
-        this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
         window.serialUI.homeRobot();
       } else {
         this.pushUndoState();
-        this.setJointsFromExternal([0, 0, 0, 0, 0, 0]);
+        this.setJointsFromExternal(homeTarget);
       }
     };
   }
@@ -1547,7 +1791,25 @@ class AppController {
       this.robot.setTCPOffset(offset);
       this.syncFromJoints(this.robot.joints);
       await this.applyDHFromTableUI(true);
-      alert('✅ Đã lưu cấu hình TCP Offset!');
+      const activeTool = this.robot?.activeToolProfile;
+      if (activeTool) {
+        activeTool.tcp_offset = JSON.parse(JSON.stringify(offset));
+        const libItem = Array.isArray(this.toolLibrary) ? this.toolLibrary.find(t => t.id === activeTool.id) : null;
+        if (libItem) libItem.tcp_offset = JSON.parse(JSON.stringify(offset));
+        try {
+          await fetch('/api/tools/update_mount', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tool_id: activeTool.id,
+              mount_offset: activeTool.mount_offset || { dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0, scale: 1 },
+              tcp_offset: offset
+            })
+          });
+        } catch (_) { }
+      }
+      this.trajectoryManager?.renderTrajectoryPreview3D?.();
+      this.toast?.('✅ Đã lưu cấu hình TCP Offset!', 'success', 2200);
     };
   }
 
@@ -1722,6 +1984,9 @@ class AppController {
     if (btnMeasure && measureBox) {
       btnMeasure.onclick = () => {
         const nextState = !this.viewport.measureMode;
+        if (nextState && this.viewport.cadMateMode) {
+          this._closeCadMatePanel?.();
+        }
         this.viewport.setMeasureMode(nextState);
         btnMeasure.classList.toggle('active', nextState);
         measureBox.style.display = nextState ? 'block' : 'none';
@@ -1737,6 +2002,155 @@ class AppController {
       btnMeasureClear.onclick = () => {
         this.viewport.clearMeasurePoints();
         if (measureText) measureText.innerHTML = 'Đã xóa hết. Chọn đối tượng đầu tiên để đo mới...';
+      };
+    }
+
+    // 3D CAD Assembly Mate Tool (Face Mate, Flush, Concentric Axis, Point)
+    const btnCadMate = document.getElementById('btn-cad-mate-tool');
+    const cadMatePanel = document.getElementById('cad-mate-panel');
+    const cadMateHover = document.getElementById('cad-mate-hover-info');
+    const cadMatePick1Lbl = document.getElementById('cad-mate-pick1-lbl');
+    const cadMatePick2Lbl = document.getElementById('cad-mate-pick2-lbl');
+    const cadMateStatus = document.getElementById('cad-mate-status-msg');
+    const cadMateOffset = document.getElementById('cad-mate-offset');
+    const btnCadMateFlip = document.getElementById('btn-cad-mate-flip');
+    const btnCadMateReset = document.getElementById('btn-cad-mate-reset-picks');
+    const btnCadMateClose = document.getElementById('btn-cad-mate-close');
+
+    let cadMateType = 'mate';
+    let cadMatePick1 = null;
+    let lastCadMateOp = null;
+
+    const resetCadMatePicks = () => {
+      cadMatePick1 = null;
+      this.viewport.setCadMatePendingHighlight(null);
+      if (cadMatePick1Lbl) cadMatePick1Lbl.innerHTML = '1️⃣ Chi tiết di chuyển: <i>Chưa chọn (click trên 3D)</i>';
+      if (cadMatePick2Lbl) cadMatePick2Lbl.innerHTML = '2️⃣ Chi tiết làm chuẩn: <i>Chờ chọn bước 1...</i>';
+    };
+
+    const closeCadMatePanel = () => {
+      this.viewport.setCadMateMode(false);
+      btnCadMate?.classList.remove('active');
+      if (cadMatePanel) cadMatePanel.style.display = 'none';
+      resetCadMatePicks();
+    };
+    this._closeCadMatePanel = closeCadMatePanel;
+
+    const describeCadEnt = (ent) => {
+      if (!ent) return '';
+      const tgt = this.robot.resolveCadTargetFromObject(ent.object);
+      const tName = tgt ? tgt.name : 'Đối tượng';
+      const kName = ent.kind === 'axis' ? 'Trục/Lỗ' : (ent.kind === 'point' ? 'Điểm' : 'Mặt phẳng');
+      return `${tName} · ${kName}`;
+    };
+
+    const syncAfterCadMate = (res) => {
+      if (!res?.ok) return;
+      if (res.target?.type === 'mounted_tool' && res.mountOffset) {
+        const mo = res.mountOffset;
+        ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+          const el = document.getElementById(`tool-mo-${k}`);
+          if (el && mo[k] !== undefined) el.value = mo[k];
+        });
+        const syncedTcp = this.robot?.syncTcpToMountedToolTip?.();
+        if (syncedTcp && this.robot?.activeToolProfile) {
+          this.robot.activeToolProfile.tcp_offset = syncedTcp;
+          this.syncTCPInputsFromModel?.();
+          this.syncFromJoints?.(this.robot.joints);
+        }
+        this.trajectoryManager?.renderTrajectoryPreview3D?.();
+      } else if (res.target?.type === 'robot_link') {
+        if (this.selectedTargetType === 'robot_link' && this.selectedPartIndex === res.target.index) {
+          this.populateInspectorForPart(res.target.index);
+        }
+      }
+    };
+
+    document.querySelectorAll('#cad-mate-type-row .measure-mode-btn').forEach(btn => {
+      btn.onclick = () => {
+        cadMateType = btn.getAttribute('data-mate') || 'mate';
+        document.querySelectorAll('#cad-mate-type-row .measure-mode-btn').forEach(b => b.classList.toggle('active', b === btn));
+        this.viewport.setCadMateMode(this.viewport.cadMateMode, cadMateType);
+        resetCadMatePicks();
+      };
+    });
+
+    if (btnCadMate && cadMatePanel) {
+      btnCadMate.onclick = () => {
+        const nextState = !this.viewport.cadMateMode;
+        if (nextState) {
+          closeMeasurePanel();
+          this.viewport.setCadMateMode(true, cadMateType);
+          cadMatePanel.style.display = 'block';
+          resetCadMatePicks();
+        } else {
+          closeCadMatePanel();
+        }
+        btnCadMate.classList.toggle('active', nextState);
+      };
+    }
+    if (btnCadMateClose) btnCadMateClose.onclick = closeCadMatePanel;
+    if (btnCadMateReset) btnCadMateReset.onclick = resetCadMatePicks;
+
+    this.viewport.onCadMateHover = (ent) => {
+      if (!cadMateHover) return;
+      cadMateHover.textContent = ent ? `🔍 ${describeCadEnt(ent)}` : 'Rê chuột lên mặt phẳng hoặc lỗ/trục trên 3D...';
+    };
+
+    this.viewport.onCadMatePick = (ent) => {
+      if (!ent) return;
+      if (!cadMatePick1) {
+        const t1 = this.robot.resolveCadTargetFromObject(ent.object);
+        if (!t1) {
+          this.toast?.('⚠️ Chi tiết 1 phải là Tay gắp hoặc Part của Robot!', 'warning', 2000);
+          return;
+        }
+        cadMatePick1 = ent;
+        this.viewport.setCadMatePendingHighlight(ent);
+        if (cadMatePick1Lbl) cadMatePick1Lbl.innerHTML = `1️⃣ Di chuyển: <b style="color:#4ade80;">${describeCadEnt(ent)}</b>`;
+        if (cadMatePick2Lbl) cadMatePick2Lbl.innerHTML = '2️⃣ Chi tiết làm chuẩn: <b style="color:#38bdf8;">Hãy click chọn mặt/trục chuẩn...</b>';
+        return;
+      }
+
+      const pick1 = cadMatePick1;
+      const pick2 = ent;
+      const offsetMm = parseFloat(cadMateOffset?.value || '0') || 0;
+      this.pushUndoState();
+      const res = this.robot.applyCadMate(pick1, pick2, cadMateType, { flip: false, offsetMm });
+      if (!res.ok) {
+        this.toast?.(`⚠️ ${res.error}`, 'warning', 2400);
+        resetCadMatePicks();
+        return;
+      }
+
+      lastCadMateOp = { pick1, pick2, mateType: cadMateType, flip: false, offsetMm };
+      syncAfterCadMate(res);
+      if (cadMatePick2Lbl) cadMatePick2Lbl.innerHTML = `2️⃣ Làm chuẩn: <b style="color:#38bdf8;">${describeCadEnt(pick2)}</b>`;
+      if (cadMateStatus) {
+        cadMateStatus.innerHTML = `✅ Đã lắp <b>${res.target.name}</b>! Có thể bấm <b>🔄 Đảo chiều</b>, <b>Ctrl+Z</b>, hoặc chọn cặp tiếp theo.`;
+      }
+      this.toast?.(`🔗 Đã lắp ráp CAD: ${res.target.name}`, 'success', 2000);
+      cadMatePick1 = null;
+      this.viewport.setCadMatePendingHighlight(null);
+    };
+
+    if (btnCadMateFlip) {
+      btnCadMateFlip.onclick = () => {
+        if (!lastCadMateOp) {
+          this.toast?.('Chưa có thao tác lắp gần nhất để đảo chiều.', 'info', 1600);
+          return;
+        }
+        // Undo previous mate then re-apply with flip toggled
+        this.undo();
+        lastCadMateOp.flip = !lastCadMateOp.flip;
+        lastCadMateOp.offsetMm = parseFloat(cadMateOffset?.value || '0') || 0;
+        this.pushUndoState();
+        const res = this.robot.applyCadMate(lastCadMateOp.pick1, lastCadMateOp.pick2, lastCadMateOp.mateType, {
+          flip: lastCadMateOp.flip,
+          offsetMm: lastCadMateOp.offsetMm
+        });
+        syncAfterCadMate(res);
+        this.toast?.('🔄 Đã đảo chiều ràng buộc!', 'info', 1600);
       };
     }
 
@@ -1902,6 +2316,47 @@ class AppController {
       return;
     }
 
+    if (this.selectedTargetType === 'mounted_tool' && this.robot?.mountedToolGroup) {
+      const grp = this.robot.mountedToolGroup;
+      const deg = (r) => Math.round(THREE.MathUtils.radToDeg(r) * 10) / 10;
+      const rnd = (v) => Math.round(v * 10) / 10;
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const mo = {
+        dx: rnd(grp.position.x),
+        dy: rnd(-grp.position.z),
+        dz: rnd(grp.position.y),
+        rx: deg(grp.rotation.x),
+        ry: deg(-grp.rotation.z),
+        rz: deg(grp.rotation.y),
+        scale: r2(Math.max(0.1, grp.scale.x || 1.0))
+      };
+      if (this.robot.activeToolProfile) {
+        this.robot.activeToolProfile.mount_offset = mo;
+      }
+      ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+        const el = document.getElementById(`tool-mo-${k}`);
+        if (el) el.value = mo[k];
+      });
+      const setInsp = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      setInsp('insp-pos-x', mo.dx);
+      setInsp('insp-pos-y', mo.dy);
+      setInsp('insp-pos-z', mo.dz);
+      setInsp('insp-rot-x', mo.rx);
+      setInsp('insp-rot-y', mo.ry);
+      setInsp('insp-rot-z', mo.rz);
+      setInsp('insp-scale-x', mo.scale);
+      setInsp('insp-scale-y', mo.scale);
+      setInsp('insp-scale-z', mo.scale);
+      const syncedTcp = this.robot?.syncTcpToMountedToolTip?.();
+      if (syncedTcp && this.robot?.activeToolProfile) {
+        this.robot.activeToolProfile.tcp_offset = syncedTcp;
+        this.syncTCPInputsFromModel?.();
+        this.syncFromJoints?.(this.robot.joints);
+      }
+      this.trajectoryManager?.renderTrajectoryPreview3D?.();
+      return;
+    }
+
     // If a Workcell Object is selected and dragged with the 3D Gizmo, update its inputs live!
     if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
       const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
@@ -1985,6 +2440,315 @@ class AppController {
   }
 
   handleFKResult(result) { }
+
+  async setupToolLibraryAndControls() {
+    this.toolLibrary = [];
+    try {
+      const res = await fetch('/api/tools');
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.tools)) {
+        this.toolLibrary = data.tools;
+      }
+    } catch (_) {
+      this.toolLibrary = [];
+    }
+
+    const sel = document.getElementById('tool-library-select');
+    if (sel && this.toolLibrary.length > 0) {
+      sel.innerHTML = '';
+      this.toolLibrary.forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = `${t.icon || '🔧'} ${t.name}`;
+        sel.appendChild(opt);
+      });
+      sel.onchange = async () => {
+        await this.applyActiveToolFromProfile(sel.value, true);
+      };
+    }
+
+    const btnScan = document.getElementById('btn-check-home-tool-col');
+    if (btnScan) {
+      btnScan.onclick = async () => {
+        const res = await this.checkCurrentAndHomeCollisions();
+        if (!res?.current?.colliding && !res?.home?.colliding) {
+          this.toast(`✅ Toàn thân, Tool & Sàn đều an toàn (Hở min hiện tại: ${res?.current?.min_clearance_mm ?? '--'} mm, Home: ${res?.home?.min_clearance_mm ?? '--'} mm)`, 'success', 3400);
+        } else {
+          this.toast('⛔ Phát hiện va chạm thân máy / Tool / Sàn (đã tô đỏ trên 3D)!', 'error', 4000);
+        }
+      };
+    }
+
+    const defaultId = this.robot?.activeToolProfile?.id || 'gripper_s3003_mgn7c';
+    this.setupToolMountOffsetControls();
+    if (this.toolLibrary.length > 0) {
+      await this.applyActiveToolFromProfile(defaultId, false);
+    }
+  }
+
+  setupToolMountOffsetControls() {
+    const readMountFromInputs = () => ({
+      dx: parseFloat(document.getElementById('tool-mo-dx')?.value ?? 0) || 0,
+      dy: parseFloat(document.getElementById('tool-mo-dy')?.value ?? 0) || 0,
+      dz: parseFloat(document.getElementById('tool-mo-dz')?.value ?? 0) || 0,
+      rx: parseFloat(document.getElementById('tool-mo-rx')?.value ?? 0) || 0,
+      ry: parseFloat(document.getElementById('tool-mo-ry')?.value ?? 0) || 0,
+      rz: parseFloat(document.getElementById('tool-mo-rz')?.value ?? 0) || 0,
+      scale: Math.max(0.1, parseFloat(document.getElementById('tool-mo-scale')?.value ?? 1.0) || 1.0),
+    });
+
+    ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+      const el = document.getElementById(`tool-mo-${k}`);
+      if (el) {
+        el.addEventListener('focus', () => this.pushUndoState());
+        el.addEventListener('input', () => {
+          const mo = readMountFromInputs();
+          if (this.robot?.activeToolProfile) {
+            this.robot.activeToolProfile.mount_offset = mo;
+          }
+          this.robot?.updateMountedToolTransform?.(mo);
+        });
+      }
+    });
+
+    const syncToolMountInputs = (mo) => {
+      if (!mo) return;
+      ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'].forEach(k => {
+        const el = document.getElementById(`tool-mo-${k}`);
+        if (el && mo[k] !== undefined) el.value = mo[k];
+      });
+    };
+
+    const toolLock = document.getElementById('tool-gizmo-axis-lock');
+    if (toolLock) {
+      toolLock.addEventListener('change', (e) => {
+        if (this.selectedTargetType !== 'mounted_tool') this.selectMountedTool();
+        this.viewport?.setGizmoAxisConstraint?.(e.target.value);
+      });
+    }
+
+    const btnToolConc = document.getElementById('btn-tool-mate-concentric');
+    if (btnToolConc) {
+      btnToolConc.onclick = () => {
+        this.pushUndoState();
+        const mo = this.robot?.constrainToolConcentricFlange?.();
+        syncToolMountInputs(mo);
+        this.toast?.('🎯 Đã đưa gốc Tool về đồng tâm mặt bích J6 (0, 0, 0)', 'success', 1800);
+      };
+    }
+
+    const btnToolFlush = document.getElementById('btn-tool-mate-flush');
+    if (btnToolFlush) {
+      btnToolFlush.onclick = () => {
+        this.pushUndoState();
+        const srcAxis = (document.getElementById('tool-align-src-axis')?.value || 'z').replace(/^[+-]/, '');
+        const mo = this.robot?.constrainToolFlushToFlange?.(srcAxis, 1);
+        syncToolMountInputs(mo);
+        this.toast?.('📐 Đã áp sát mặt đáy Tool khít mặt bích J6', 'success', 1800);
+      };
+    }
+
+    const btnToolAlign = document.getElementById('btn-tool-align-axis');
+    if (btnToolAlign) {
+      btnToolAlign.onclick = () => {
+        this.pushUndoState();
+        const srcAxis = document.getElementById('tool-align-src-axis')?.value || 'z';
+        const tgtJoint = parseInt(document.getElementById('tool-align-target-joint')?.value ?? '6', 10);
+        const tgtAxis = document.getElementById('tool-align-target-axis')?.value || 'z';
+        const mo = this.robot?.alignToolAxisToJoint?.(tgtJoint, srcAxis, tgtAxis);
+        syncToolMountInputs(mo);
+        this.toast?.(`🧲 Đã căn trục Tool (${srcAxis.toUpperCase()}) thẳng hàng theo Khớp J${tgtJoint} (${tgtAxis.toUpperCase()})`, 'success', 2000);
+      };
+    }
+
+    ['x', 'y', 'z'].forEach(ax => {
+      const btnRot = document.getElementById(`btn-tool-rot90-${ax}`);
+      if (btnRot) {
+        btnRot.onclick = () => {
+          this.pushUndoState();
+          const mo = this.robot?.rotateToolStep90?.(ax, 1);
+          syncToolMountInputs(mo);
+        };
+      }
+    });
+
+    const btnSave = document.getElementById('btn-save-tool-mount');
+    if (btnSave) {
+      btnSave.onclick = async () => {
+        const tool = this.robot?.activeToolProfile;
+        if (!tool) return;
+        const mo = readMountFromInputs();
+        tool.mount_offset = mo;
+        this.robot?.updateMountedToolTransform?.(mo);
+        await this.saveActiveToolMountOffset(true, { syncTcpFromTip: true });
+      };
+    }
+  }
+
+  async applyActiveToolFromProfile(toolId, persistToServer = false, { preserveTcp = false } = {}) {
+    if (!Array.isArray(this.toolLibrary) || this.toolLibrary.length === 0) return;
+    const tool = this.toolLibrary.find(t => t.id === toolId) || this.toolLibrary[0];
+    if (!tool) return;
+
+    const sel = document.getElementById('tool-library-select');
+    if (sel) sel.value = tool.id;
+
+    const titleEl = document.getElementById('tool-card-title');
+    if (titleEl) titleEl.textContent = `▼ ${tool.icon || '🔧'} ${tool.name}`;
+    const descEl = document.getElementById('tool-profile-desc');
+    if (descEl) descEl.textContent = tool.description || '';
+
+    const badge = document.getElementById('gripper-mm-badge');
+    const servoPane = document.getElementById('tool-panel-servo-mm');
+    const ioPane = document.getElementById('tool-panel-io');
+    const passivePane = document.getElementById('tool-panel-passive');
+    const cType = tool.control_type || 'none';
+
+    if (servoPane) servoPane.style.display = (cType === 'servo_mm') ? 'block' : 'none';
+    if (ioPane) ioPane.style.display = (cType === 'digital_io' || cType === 'spindle_io') ? 'block' : 'none';
+    if (passivePane) passivePane.style.display = (cType === 'passive' || cType === 'none') ? 'block' : 'none';
+    if (badge) {
+      badge.style.display = (cType === 'servo_mm') ? 'inline' : 'none';
+    }
+
+    if (cType === 'digital_io' || cType === 'spindle_io') {
+      const btnOn = document.getElementById('btn-tool-io-on');
+      const btnOff = document.getElementById('btn-tool-io-off');
+      const onLbl = tool.actions?.on_label || '⚡ Bật Tool';
+      const offLbl = tool.actions?.off_label || '⏹ Tắt Tool';
+      const pin = tool.pin ?? 1;
+      if (btnOn) {
+        btnOn.textContent = onLbl;
+        btnOn.onclick = () => this.serialUI?.sendToolIO?.(pin, 1, onLbl);
+      }
+      if (btnOff) {
+        btnOff.textContent = offLbl;
+        btnOff.onclick = () => this.serialUI?.sendToolIO?.(pin, 0, offLbl);
+      }
+    }
+
+    // Dynamically adapt OLP Waypoint action buttons to match the active tool's profile!
+    const btnOlpOpen = document.getElementById('btn-add-gripper-open');
+    const btnOlpClose = document.getElementById('btn-add-gripper-close');
+    const btnOlpCustom = document.getElementById('btn-add-gripper-custom');
+    const tm = this.trajectoryManager;
+    if (tm && btnOlpOpen && btnOlpClose && btnOlpCustom) {
+      if (cType === 'servo_mm') {
+        btnOlpOpen.style.display = '';
+        btnOlpClose.style.display = '';
+        btnOlpCustom.style.display = '';
+        btnOlpOpen.textContent = '🔓 Mở kẹp';
+        btnOlpClose.textContent = '🔒 Đóng kẹp';
+        btnOlpOpen.onclick = () => tm.addGripperWaypoint('OPEN');
+        btnOlpClose.onclick = () => tm.addGripperWaypoint('CLOSE');
+        btnOlpCustom.onclick = () => tm.addGripperWaypoint('CUSTOM', -1, this.currentGripperMm ?? 30);
+      } else if (cType === 'digital_io' || cType === 'spindle_io') {
+        const onLbl = tool.actions?.on_label || '⚡ Bật Tool';
+        const offLbl = tool.actions?.off_label || '⏹ Tắt Tool';
+        const pin = tool.pin ?? 1;
+        const dw = tool.actions?.dwell_ms ?? 300;
+        btnOlpOpen.style.display = '';
+        btnOlpClose.style.display = '';
+        btnOlpCustom.style.display = 'none';
+        btnOlpOpen.textContent = onLbl;
+        btnOlpClose.textContent = offLbl;
+        btnOlpOpen.onclick = () => tm.addToolIOWaypoint(1, onLbl, pin, dw);
+        btnOlpClose.onclick = () => tm.addToolIOWaypoint(0, offLbl, pin, dw);
+      } else {
+        btnOlpOpen.style.display = 'none';
+        btnOlpClose.style.display = 'none';
+        btnOlpCustom.style.display = 'none';
+      }
+    }
+
+    await this.robot?.setActiveToolProfile?.(tool);
+    this.updatePickableObjects();
+    const mo = tool.mount_offset || {};
+    const moDetails = document.getElementById('tool-mount-details');
+    if (moDetails) moDetails.style.display = (tool.id === 'none') ? 'none' : 'block';
+    ['dx', 'dy', 'dz', 'rx', 'ry', 'rz'].forEach(k => {
+      const el = document.getElementById(`tool-mo-${k}`);
+      if (el) el.value = mo[k] ?? 0;
+    });
+    const elScale = document.getElementById('tool-mo-scale');
+    if (elScale) elScale.value = mo.scale ?? 1.0;
+
+    if (tool.tcp_offset && !preserveTcp) {
+      this.robot?.setTCPOffset?.(tool.tcp_offset);
+      this.syncFromJoints?.(this.robot.joints);
+      this.syncTCPInputsFromModel?.();
+    } else if (preserveTcp) {
+      this.syncTCPInputsFromModel?.();
+    }
+
+    if (persistToServer) {
+      await fetch('/api/tools/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool_id: tool.id })
+      }).catch(() => {});
+    }
+
+    await this.checkCurrentAndHomeCollisions();
+  }
+
+  async checkCurrentAndHomeCollisions(customPose = null) {
+    if (!this.robot) return null;
+    const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
+    const avoidCfg = this.trajectoryManager?.getAvoidanceSettings?.() || { safety_margin_mm: 15, floor_z_mm: 5 };
+    const linkRadii = this.trajectoryManager?.getEstimatedLinkRadii?.() || [36, 36, 32, 30, 28, 26, 24, 34];
+    const t = this.robot.tcpOffset || { x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0 };
+    const tcpArr = [t.x || 0, t.y || 0, t.z || 0, t.roll || 0, t.pitch || 0, t.yaw || 0];
+
+    const checkPose = async (q) => {
+      const r = await fetch('/api/check_collision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          joints: q,
+          obstacles,
+          dh_table: this.robot.dhTable,
+          tcp_offset: tcpArr,
+          sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
+          safety_margin_mm: avoidCfg.safety_margin_mm,
+          link_radii: linkRadii,
+          floor_z_mm: avoidCfg.floor_z_mm
+        })
+      });
+      return r.ok ? r.json() : null;
+    };
+
+    try {
+      const [curRes, homeRes] = await Promise.all([
+        checkPose(customPose || this.robot.joints),
+        checkPose([0, 0, 0, 0, 0, 0])
+      ]);
+      const banner = document.getElementById('tool-collision-banner');
+      const curBad = !!curRes?.colliding;
+      const homeBad = !!homeRes?.colliding;
+
+      if (curBad) {
+        this.robot.setCollisionHighlight?.(curRes.colliding_links || []);
+      } else {
+        this.robot.clearCollisionHighlight?.();
+      }
+
+      if (banner) {
+        if (curBad || homeBad) {
+          const lines = [];
+          if (curBad) lines.push(`⛔ <b>Vị trí hiện tại:</b> ${(curRes.colliding_obstacles || []).join(', ')} (${curRes.min_clearance_mm} mm)`);
+          if (homeBad) lines.push(`⚠️ <b>Điểm Home [0..0]:</b> ${(homeRes.colliding_obstacles || []).join(', ')} (${homeRes.min_clearance_mm} mm) — nên đặt <b>Bù Home (°)</b> ở Tab 3 để tránh va chạm!`);
+          banner.innerHTML = lines.join('<br>');
+          banner.style.display = 'block';
+        } else {
+          banner.style.display = 'none';
+        }
+      }
+      return { current: curRes, home: homeRes };
+    } catch (_) {
+      return null;
+    }
+  }
 
   syncGripperMaxRange(maxMm) {
     const cap = Math.max(5, parseFloat(maxMm) || 60);

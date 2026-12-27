@@ -36,7 +36,8 @@ class TrajectoryManager {
         this.addGripperWaypoint('CUSTOM', -1, curMm);
       };
     }
-    document.getElementById('btn-add-wait').onclick = () => this.addWaitWaypoint(500);
+    const btnAddWait = document.getElementById('btn-add-wait');
+    if (btnAddWait) btnAddWait.onclick = () => this.addWaitWaypoint(500);
 
     const btnGuide = document.getElementById('btn-motion-guide');
     const guideBox = document.getElementById('motion-guide-box');
@@ -261,7 +262,9 @@ class TrajectoryManager {
 
   addHomeWaypoint(insertAfterIdx = -1) {
     const savedJoints = [...this.robot.joints];
-    const homeJoints = [0, 0, 0, 0, 0, 0];
+    const homeJoints = (Array.isArray(this.robot?.homeBackoffOffsets) && this.robot.homeBackoffOffsets.length >= 6)
+      ? [...this.robot.homeBackoffOffsets]
+      : [0, 0, 0, 0, 0, 0];
     this.robot.setJointAngles(homeJoints);
     const homeTcp = this.robot.getTCPWorldPose();
     this.robot.setJointAngles(savedJoints);
@@ -283,6 +286,26 @@ class TrajectoryManager {
     }
     this.updateListUI();
     window.app?.toast?.('⌂ Đã thêm điểm Về Home [0°, 0°, 0°, 0°, 0°, 0°] chuẩn MoveJ an toàn!', 'success', 2800);
+  }
+
+  addToolIOWaypoint(value, label, pin = 1, dwellMs = 300, insertAfterIdx = -1) {
+    const wp = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      type: 'SetIO',
+      value: value ? 1 : 0,
+      state: value ? 'CLOSE' : 'OPEN',
+      pin: pin || 1,
+      label: label || (value ? 'Bật Tool' : 'Tắt Tool'),
+      dwell_ms: dwellMs,
+      comment: ''
+    };
+    if (insertAfterIdx >= 0 && insertAfterIdx < this.waypoints.length) {
+      this.waypoints.splice(insertAfterIdx + 1, 0, wp);
+    } else {
+      this.waypoints.push(wp);
+    }
+    this.updateListUI();
+    window.app?.toast?.(`⚡ Đã thêm lệnh: ${wp.label} (Pin ${wp.pin})`, 'success', 2000);
   }
 
   addGripperWaypoint(state, insertAfterIdx = -1, customMm = null) {
@@ -635,17 +658,13 @@ class TrajectoryManager {
     const group = new THREE.Group();
     group.name = 'TrajectoryPreview3D';
 
-    // Draw waypoint spheres & MoveC Via markers
+    // Draw waypoint spheres & MoveC Via markers using live FK at wp.joints
+    const savedJoints = [...this.robot.joints];
     this.waypoints.forEach((wp) => {
       if (!Array.isArray(wp.joints)) return;
-      let pos = wp.cartesian ? toThree(wp.cartesian) : null;
-      if (!pos) {
-        const saved = [...this.robot.joints];
-        this.robot.setJointAngles(wp.joints);
-        pos = new THREE.Vector3();
-        this.robot.tcpTarget.getWorldPosition(pos);
-        this.robot.setJointAngles(saved);
-      }
+      this.robot.setJointAngles(wp.joints);
+      const pos = new THREE.Vector3();
+      this.robot.tcpTarget.getWorldPosition(pos);
       const isAvoid = this.isAutoAvoidWaypoint(wp);
       const tUpper = String(wp.type || 'MoveJ').toUpperCase();
       const color = isAvoid ? 0xfbbf24 : (tUpper === 'MOVEC' ? 0xc084fc : (tUpper === 'MOVEL' ? 0x34d399 : 0x38bdf8));
@@ -667,6 +686,7 @@ class TrajectoryManager {
         group.add(viaMarker);
       }
     });
+    this.robot.setJointAngles(savedJoints);
 
     // Draw exact per-segment curves (MoveJ = blue/amber, MoveL = green straight line, MoveC = purple circular arc)
     if (planned && Array.isArray(planned.segments) && planned.segments.length > 0) {
@@ -714,6 +734,7 @@ class TrajectoryManager {
       }
     }
 
+    group.visible = (window.app?.activeWorkspace === 'ws-control');
     scene.add(group);
     this.previewGroup = group;
   }
@@ -768,6 +789,10 @@ class TrajectoryManager {
           : (wp.state === 'CLOSE' ? 0 : maxMm);
         const stTxt = wMm <= 0.1 ? 'ĐÓNG' : (wMm >= maxMm - 0.1 ? 'MỞ' : 'KẸP CỮ');
         infoText = `S3003 PE12: ${stTxt} ${wMm.toFixed(1)}mm (${wp.dwell_ms ?? 350}ms)`;
+      } else if (tUpper === 'SETIO') {
+        badgeClass = 'type-gripper';
+        const lbl = wp.label || (wp.value ? 'BẬT Tool' : 'TẮT Tool');
+        infoText = `${lbl} (Pin ${wp.pin || 1})`;
       } else if (tUpper === 'WAIT') {
         badgeClass = 'type-gripper';
         infoText = `Chờ ${wp.delay_ms ?? 500} ms`;
@@ -971,7 +996,11 @@ class TrajectoryManager {
             wp.dwell_ms = Math.max(0, parseInt(e.target.value, 10) || 0);
             this.updateListUI();
           });
-        } else if (tUpper === 'WAIT') {
+        } else if (tUpper === 'SETIO') {
+        badgeClass = 'type-gripper';
+        const lbl = wp.label || (wp.value ? 'BẬT Tool' : 'TẮT Tool');
+        infoText = `${lbl} (Pin ${wp.pin || 1})`;
+      } else if (tUpper === 'WAIT') {
           drawer.innerHTML = `
             <div style="display:flex;align-items:center;gap:6px;">
               <label style="color:var(--text-dim);font-size:10px;white-space:nowrap;">Thời gian chờ (ms):</label>
@@ -1083,6 +1112,26 @@ class TrajectoryManager {
     if (this.waypoints.length < 2) {
       window.app?.toast?.('Cần tối thiểu 2 điểm trong kịch bản để chạy quỹ đạo!', 'warning');
       return;
+    }
+
+    // Pre-flight self-collision (gripper <-> body), floor & obstacle check BEFORE simulation or real run!
+    const colCheck = await this.runPreRunCollisionCheck({ silentIfSafe: true });
+    if (colCheck && !colCheck.ok) {
+      const summary = (colCheck.details || []).slice(0, 3).join('\n');
+      if (realMode) {
+        window.app?.toast?.('⛔ PHÁT HIỆN VA CHẠM — Đã khóa Chạy Thực Tế để bảo vệ tay máy & tay gắp!', 'error', 4500);
+        return;
+      }
+      const proceedInspect = confirm(
+        `⛔ PHÁT HIỆN VA CHẠM (Tay gắp / Thân máy / Sàn / Vật cản):\n` +
+        `${summary}\n\n` +
+        `Các khâu va chạm đã được tô ĐỎ trên 3D.\n` +
+        `Bấm HỦY (Cancel) để dừng lại chỉnh sửa, hoặc OK nếu bạn chỉ muốn chạy thử để quan sát điểm va chạm.`
+      );
+      if (!proceedInspect) {
+        window.app?.toast?.('⛔ Đã dừng mô phỏng do phát hiện va chạm!', 'warning', 3000);
+        return;
+      }
     }
 
     if (realMode) {
@@ -1203,7 +1252,7 @@ class TrajectoryManager {
         } else {
           await this.animateInterpolation(this.robot.joints, wp.joints);
         }
-      } else if (wp.type === 'Gripper') {
+      } else if (String(wp.type || '').toUpperCase() === 'GRIPPER') {
         const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
         const targetMm = (wp.width_mm !== undefined && wp.width_mm !== null)
           ? Number(wp.width_mm)
@@ -1222,7 +1271,10 @@ class TrajectoryManager {
           };
           requestAnimationFrame(tick);
         });
-      } else if (wp.type === 'Wait') {
+      } else if (String(wp.type || '').toUpperCase() === 'SETIO') {
+        window.serialUI?.logMessage?.('SYS', `[SIM] ${wp.label || 'Tool IO'} (Pin ${wp.pin || 1} = ${wp.value ? 1 : 0})`);
+        await new Promise(r => setTimeout(r, Math.min(400, wp.dwell_ms ?? 250)));
+      } else if (String(wp.type || '').toUpperCase() === 'WAIT') {
         const ms = Math.max(0, wp.delay_ms || 0);
         await new Promise(r => setTimeout(r, Math.min(ms, 600)));
       }
@@ -1524,7 +1576,8 @@ class TrajectoryManager {
   getEstimatedLinkRadii() {
     const avoidCfg = this.getAvoidanceSettings();
     const rScale = avoidCfg.radius_scale || 1.0;
-    const linkRadii = [36, 36, 32, 30, 28, 26, 24].map(r => Math.round(r * rScale));
+    const toolRadius = Math.max(16, this.robot?.activeToolProfile?.collision?.radius_mm || 28);
+    const linkRadii = [36, 36, 32, 30, 28, 26, 24, toolRadius].map(r => Math.round(r * rScale));
     for (let li = 0; li <= 6; li++) {
       const b = this.robot.stlBounds?.[li];
       if (b) {
@@ -1536,7 +1589,7 @@ class TrajectoryManager {
     return linkRadii;
   }
 
-  async checkTrajectoryCollisionsUI() {
+  async runPreRunCollisionCheck({ silentIfSafe = false } = {}) {
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
     const avoidCfg = this.getAvoidanceSettings();
     const tcpOff = this._getTcpOffsetArray();
@@ -1582,18 +1635,31 @@ class TrajectoryManager {
         }
         this.robot.setCollisionHighlight?.(Array.from(badLinks));
         this.showCollisionReport('danger', `⛔ <b>Phát hiện va chạm!</b><br>${details.slice(0, 3).join('<br>')}`);
-        window.app?.toast?.('Phát hiện va chạm — các khâu bị tô đỏ trên 3D', 'error');
-      } else {
-        this.robot.clearCollisionHighlight?.();
+        if (!silentIfSafe) {
+          window.app?.toast?.('Phát hiện va chạm — các khâu bị tô đỏ trên 3D', 'error');
+        }
+        return { ok: false, data, details };
+      }
+
+      this.robot.clearCollisionHighlight?.();
+      if (!silentIfSafe) {
         this.showCollisionReport(
           'safe',
           `✅ <b>An toàn — Không có va chạm</b><br>Khoảng hở nhỏ nhất: <b>${data.min_clearance_mm} mm</b> (lề: ${avoidCfg.safety_margin_mm} mm)`
         );
         window.app?.toast?.(`Không có va chạm (hở ${data.min_clearance_mm} mm)`, 'success');
       }
+      return { ok: true, data, details: [] };
     } catch (err) {
-      this.showCollisionReport('danger', `Lỗi kiểm tra va chạm: ${err.message}`);
-      window.app?.toast?.('Lỗi kiểm tra va chạm: ' + err.message, 'error');
+      if (!silentIfSafe) {
+        this.showCollisionReport('danger', `Lỗi kiểm tra va chạm: ${err.message}`);
+        window.app?.toast?.('Lỗi kiểm tra va chạm: ' + err.message, 'error');
+      }
+      return null;
     }
+  }
+
+  async checkTrajectoryCollisionsUI() {
+    return this.runPreRunCollisionCheck({ silentIfSafe: false });
   }
 }

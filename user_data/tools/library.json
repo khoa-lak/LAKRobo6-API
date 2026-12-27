@@ -1,0 +1,128 @@
+{
+  "tools": [
+    {
+      "id": "none",
+      "name": "Không gắn Tool (Chỉ mặt bích J6)",
+      "category": "none",
+      "control_type": "none",
+      "icon": "🔩",
+      "description": "Mặt bích J6 tiêu chuẩn không gắn đầu công tác.",
+      "stl_file": null,
+      "body_stl": null,
+      "jaw_neg_stl": null,
+      "jaw_pos_stl": null,
+      "mount_offset": { "dx": 0, "dy": 0, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 0, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 0, "radius_mm": 22 },
+      "actions": {}
+    },
+    {
+      "id": "gripper_s3003_mgn7c",
+      "name": "Tay Gắp Servo S3003 (MGN7C 0–60mm)",
+      "category": "servo_gripper",
+      "control_type": "servo_mm",
+      "icon": "🤏",
+      "pin": "PE12",
+      "description": "Tay gắp tịnh tiến ray trượt MGN7C dẫn động cơ cấu 4 khâu bằng Servo Futaba S3003 (PE12, mở 0–60mm).",
+      "stl_file": "/api/tools/gripper_s3003_mgn7c/stl/gripper_s3003_mgn7c.stl",
+      "body_stl": "/api/tools/gripper_s3003_mgn7c/stl/gripper_s3003_body.stl",
+      "jaw_neg_stl": "/api/tools/gripper_s3003_mgn7c/stl/gripper_s3003_jaw_neg.stl",
+      "jaw_pos_stl": "/api/tools/gripper_s3003_mgn7c/stl/gripper_s3003_jaw_pos.stl",
+      "mount_offset": { "dx": 0, "dy": -27.05, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 179.1, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 179.1, "radius_mm": 34 },
+      "servo": {
+        "max_mm": 60,
+        "close_us": 550,
+        "open_us": 1550,
+        "mid_us": 883,
+        "linkage_mode": 0,
+        "dwell_ms": 350
+      },
+      "actions": {
+        "open_label": "🔓 Mở kẹp (60mm)",
+        "close_label": "🔒 Đóng kẹp (0mm)",
+        "custom_label": "🤏 Kẹp theo cữ"
+      }
+    },
+    {
+      "id": "pneumatic_gripper",
+      "name": "Tay Gắp Hơi / Khí Nén (Đóng / Mở)",
+      "category": "pneumatic_gripper",
+      "control_type": "digital_io",
+      "icon": "💨",
+      "pin": 1,
+      "description": "Tay gắp khí nén 2 trạng thái điều khiển qua van điện từ 5/2 (Đóng / Mở).",
+      "stl_file": null,
+      "body_stl": null,
+      "jaw_neg_stl": null,
+      "jaw_pos_stl": null,
+      "mount_offset": { "dx": 0, "dy": -27.05, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 95, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 95, "radius_mm": 26 },
+      "actions": {
+        "on_label": "🔒 Kẹp khí (Đóng)",
+        "off_label": "🔓 Nhả khí (Mở)",
+        "dwell_ms": 250
+      }
+    },
+    {
+      "id": "spindle_drill",
+      "name": "Mũi Khoan / Phay Mini (Bật / Tắt)",
+      "category": "spindle_drill",
+      "control_type": "spindle_io",
+      "icon": "🌀",
+      "pin": 2,
+      "description": "Đầu khoan / phay tốc độ cao điều khiển Bật / Tắt qua ngõ ra điều khiển.",
+      "stl_file": null,
+      "body_stl": null,
+      "jaw_neg_stl": null,
+      "jaw_pos_stl": null,
+      "mount_offset": { "dx": 0, "dy": -27.05, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 115, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 115, "radius_mm": 22 },
+      "actions": {
+        "on_label": "🌀 Bật mũi khoan",
+        "off_label": "⏹ Tắt mũi khoan",
+        "dwell_ms": 400
+      }
+    },
+    {
+      "id": "welder_torch",
+      "name": "Tay Hàn / Mỏ Hàn (Bật / Tắt)",
+      "category": "welder",
+      "control_type": "digital_io",
+      "icon": "🔥",
+      "pin": 3,
+      "description": "Đầu hàn tự động điều khiển Bật / Tắt mỏ hàn theo quỹ đạo MoveL / MoveC.",
+      "stl_file": null,
+      "body_stl": null,
+      "jaw_neg_stl": null,
+      "jaw_pos_stl": null,
+      "mount_offset": { "dx": 0, "dy": -27.05, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 135, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 135, "radius_mm": 18 },
+      "actions": {
+        "on_label": "🔥 Bật mỏ hàn",
+        "off_label": "⏹ Tắt mỏ hàn",
+        "dwell_ms": 300
+      }
+    },
+    {
+      "id": "pen_plotter",
+      "name": "Bút Vẽ / Đầu Chạm Thụ Động",
+      "category": "pen_plotter",
+      "control_type": "passive",
+      "icon": "✒️",
+      "description": "Đầu bút vẽ / đầu dò cơ khí thụ động (điều khiển nét vẽ bằng độ cao Z trong MoveL/MoveC).",
+      "stl_file": null,
+      "body_stl": null,
+      "jaw_neg_stl": null,
+      "jaw_pos_stl": null,
+      "mount_offset": { "dx": 0, "dy": -27.05, "dz": 0, "rx": 0, "ry": 0, "rz": 0, "scale": 1.0 },
+      "tcp_offset": { "x": 100, "y": -27.05, "z": 0, "roll": 0, "pitch": 0, "yaw": 0 },
+      "collision": { "length_mm": 100, "radius_mm": 12 },
+      "actions": {}
+    }
+  ]
+}

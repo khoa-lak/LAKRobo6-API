@@ -569,10 +569,9 @@ def plan_full_program(
         if not isinstance(joints, list) or len(joints) < 6:
             continue
 
-        # Ensure waypoint has accurate cartesian/orientation if missing
-        if not isinstance(wp.get("cartesian"), dict) or not isinstance(wp.get("orientation"), dict):
-            fk = forward_kinematics(joints[:6], tcp_offset, dh_table=table, sim_home_offsets=sim_off)
-            wp = {**wp, "cartesian": fk["position"], "orientation": fk["orientation"]}
+        # Always sync waypoint cartesian/orientation from live FK (dh_table + tcp_offset + sim_home_offsets)
+        fk = forward_kinematics(joints[:6], tcp_offset, dh_table=table, sim_home_offsets=sim_off)
+        wp = {**wp, "cartesian": fk["position"], "orientation": fk["orientation"]}
 
         if prev_wp is None:
             prev_wp = wp

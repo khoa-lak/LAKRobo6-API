@@ -408,6 +408,11 @@ class STLManager {
     if (profile.tcp_offset) {
       this.robot.setTCPOffset(profile.tcp_offset);
     }
+    if (this.app && typeof this.app.applyActiveToolFromProfile === 'function') {
+      await this.app.applyActiveToolFromProfile(profile.active_tool_id || 'gripper_s3003_mgn7c', false, {
+        preserveTcp: !!profile.tcp_offset
+      });
+    }
 
     this.savedStlInfo = profile.saved_stls || {};
     const indices = Object.keys(this.savedStlInfo);
