@@ -183,9 +183,18 @@ class SerialManager:
             return False
 
     def abort_stream(self):
-        """Gracefully stops active program streaming without latching hardware E-STOP."""
+        """Immediately halts active motion & flushes STM32 lookahead queue (M410) while keeping motors Enabled."""
         self.is_streaming = False
         self._abort_stream_event.set()
+        if self.is_connected and self.ser:
+            try:
+                with self.write_lock:
+                    if self.ser and self.ser.is_open:
+                        self.ser.write(b"\nM410\n")
+                        self.ser.flush()
+                self.log("TX", "M410 (Soft-stop & flush queue, keep EN ON)")
+            except Exception as e:
+                self.log("ERR", f"Soft-stop write error: {str(e)}")
         self.log("WRN", "Program stream stop requested by user.")
 
     def emergency_stop(self):

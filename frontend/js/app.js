@@ -1022,6 +1022,10 @@ class AppController {
           obj.mesh.rotation.set(r(rx), r(rz), r(-ry));
           // Robotics [Sx, Sy, Sz] -> Three.js [X, Y_up, Z] = [sx, sz, sy]
           obj.mesh.scale.set(sx, sz, sy);
+          if (obj.is_workpiece) {
+            obj.homePos = obj.mesh.position.clone();
+            obj.homeQuat = obj.mesh.quaternion.clone();
+          }
           this.stlManager.refreshSafetyEnvelope?.();
         }
       }
@@ -1036,6 +1040,12 @@ class AppController {
       if (el) {
         el.addEventListener('focus', () => this.pushUndoState());
         el.addEventListener('input', applyInspectorInputsLive);
+        el.addEventListener('change', () => {
+          applyInspectorInputsLive();
+          if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
+            this.stlManager?.saveWorkcellToServer?.();
+          }
+        });
       }
     });
 
@@ -1602,7 +1612,7 @@ class AppController {
     if (btnSaveDh) {
       btnSaveDh.onclick = async () => {
         await this.applyDHFromTableUI(true);
-        alert('✅ Đã lưu Bảng thông số DH vào Model hiện tại!');
+        this.toast?.('💾 Đã lưu Bảng DH vào Model!', 'success', 2400);
       };
     }
 
@@ -1740,7 +1750,7 @@ class AppController {
       const chkSyncHw = document.getElementById('chk-sync-hw-jog');
       if (window.serialUI && window.serialUI.isConnected && chkSyncHw && chkSyncHw.checked) {
         if (window.serialUI.estopActive) {
-          alert('⛔ E-STOP đang kích hoạt! Hãy tắt E-STOP (M999) trước khi về Home.');
+          this.toast?.('⛔ E-STOP đang bật — bấm Tắt E-STOP (M999) trước khi về Home.', 'error', 4000);
           return;
         }
         this.pushUndoState();
@@ -2357,10 +2367,28 @@ class AppController {
       return;
     }
 
+    if (this.selectedTargetType === 'tool_ghost') {
+      const gp = this.robot?.getToolTargetGhostTCPWorldPose?.();
+      if (gp) {
+        const setWp = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        setWp('wp-ghost-x', gp.x);
+        setWp('wp-ghost-y', gp.y);
+        setWp('wp-ghost-z', gp.z);
+        setWp('wp-ghost-r', gp.roll);
+        setWp('wp-ghost-p', gp.pitch);
+        setWp('wp-ghost-yaw', gp.yaw);
+      }
+      return;
+    }
+
     // If a Workcell Object is selected and dragged with the 3D Gizmo, update its inputs live!
     if (this.selectedTargetType === 'workcell' && this.selectedPartIndex >= 0) {
       const obj = this.stlManager.workcellObjects[this.selectedPartIndex];
       if (obj && obj.mesh) {
+        if (obj.is_workpiece) {
+          obj.homePos = obj.mesh.position.clone();
+          obj.homeQuat = obj.mesh.quaternion.clone();
+        }
         const deg = (r) => Math.round(THREE.MathUtils.radToDeg(r) * 10) / 10;
         const rnd = (v) => Math.round(v * 10) / 10;
         const r2 = (v) => Math.round(v * 100) / 100;
@@ -2680,6 +2708,11 @@ class AppController {
     } else if (preserveTcp) {
       this.syncTCPInputsFromModel?.();
     }
+    this._refreshWorkpieceToolActionOptions?.();
+    if (this.robot?.toolTargetGhost?.visible) {
+      const curPose = this.robot.getToolTargetGhostTCPWorldPose();
+      this.robot.showToolTargetGhost(curPose);
+    }
 
     if (persistToServer) {
       await fetch('/api/tools/select', {
@@ -2796,10 +2829,7 @@ class AppController {
     if (!sum || !this.serialUI) return;
     const cfg = this.serialUI.getMotorSettings();
     const maxMm = cfg.gripper_max_mm ?? 60;
-    const midMm = Math.round(maxMm * 0.5);
-    const modeNames = ['4-khâu arcsin', '4-khâu arccos', '3-mốc chuẩn', 'Tuyến tính'];
-    const mLbl = modeNames[cfg.gripper_linkage_mode ?? 0] || modeNames[0];
-    sum.textContent = `0mm:${cfg.gripper_close_us ?? 550}µs · ${midMm}mm:${cfg.gripper_mid_us ?? 883}µs · ${maxMm}mm:${cfg.gripper_open_us ?? 1550}µs [${mLbl}]`;
+    sum.textContent = `0mm: ${cfg.gripper_close_us ?? 550}µs · ${maxMm}mm: ${cfg.gripper_open_us ?? 1550}µs (tự sinh 0–${maxMm}mm)`;
   }
 
   setupGripperControls() {
@@ -2852,7 +2882,6 @@ class AppController {
     const btnPDec = document.getElementById('btn-probe-dec');
     const btnPInc = document.getElementById('btn-probe-inc');
     const btnSet0 = document.getElementById('btn-set-grip-0');
-    const btnSet30 = document.getElementById('btn-set-grip-30');
     const btnSet60 = document.getElementById('btn-set-grip-60');
 
     const setProbeUs = (rawUs, sendLive = true, throttled = true) => {
@@ -2890,23 +2919,16 @@ class AppController {
 
       if (which === 'close') {
         if (elClose) elClose.value = String(us);
-        // Auto-recompute 4-bar arcsin(0.5) = 1/3 throw midpoint if user hasn't switched to 3-point custom yet
-        if (elMode && elMode.value === '0' && elOpen && elMid) {
-          const openVal = parseInt(elOpen.value || '1550', 10) || 1550;
-          elMid.value = String(Math.round(us + (openVal - us) / 3.0));
-        }
+        const openVal = parseInt(elOpen?.value || '1550', 10) || 1550;
+        if (elMid) elMid.value = String(Math.round((us + openVal) * 0.5));
+        if (elMode) elMode.value = '3';
         this.setGripperMm(0, false);
       } else if (which === 'open') {
         if (elOpen) elOpen.value = String(us);
-        if (elMode && elMode.value === '0' && elClose && elMid) {
-          const closeVal = parseInt(elClose.value || '550', 10) || 550;
-          elMid.value = String(Math.round(closeVal + (us - closeVal) / 3.0));
-        }
+        const closeVal = parseInt(elClose?.value || '550', 10) || 550;
+        if (elMid) elMid.value = String(Math.round((closeVal + us) * 0.5));
+        if (elMode) elMode.value = '3';
         this.setGripperMm(mMax, false);
-      } else if (which === 'mid') {
-        if (elMid) elMid.value = String(us);
-        if (elMode) elMode.value = '2'; // Switch automatically to exact 3-point PCHIP calibration!
-        this.setGripperMm(mMax * 0.5, false);
       }
 
       if (this.serialUI?._readMotorSettingsFromUI) {
@@ -2919,12 +2941,11 @@ class AppController {
         }
       }
       this.refreshGripperCalSummary();
-      const labelMap = { close: 'Đóng kín (0 mm)', mid: `Giữa (${Math.round(mMax * 0.5)} mm - Bù 4 khâu 3 mốc)`, open: `Mở hết (${mMax} mm)` };
-      this.toast(`✅ Đã chốt mốc ${labelMap[which]} = ${us} µs & lưu vào Flash STM32!`, 'success', 2800);
+      const labelMap = { close: 'Đóng kín (0 mm)', open: `Mở hết (${mMax} mm)` };
+      this.toast(`✅ Đã chốt mốc ${labelMap[which]} = ${us} µs & tự sinh dải 0–${mMax} mm!`, 'success', 2800);
     };
 
     if (btnSet0) btnSet0.onclick = () => commitCalibrationPoint('close');
-    if (btnSet30) btnSet30.onclick = () => commitCalibrationPoint('mid');
     if (btnSet60) btnSet60.onclick = () => commitCalibrationPoint('open');
     this.refreshGripperCalSummary();
   }
@@ -3005,11 +3026,300 @@ class AppController {
 
   setupObstacleQuickButtons() {
     const btnBox = document.getElementById('btn-add-prim-box');
-    if (btnBox) btnBox.onclick = () => this.stlManager.addPrimitiveBox();
+    if (btnBox) btnBox.onclick = () => this.stlManager.addPrimitiveBox(false);
     const btnCyl = document.getElementById('btn-add-prim-cyl');
-    if (btnCyl) btnCyl.onclick = () => this.stlManager.addPrimitiveCylinder();
+    if (btnCyl) btnCyl.onclick = () => this.stlManager.addPrimitiveCylinder(false);
     const chkEnv = document.getElementById('chk-show-safety-env');
     if (chkEnv) chkEnv.onchange = (e) => this.stlManager.setSafetyEnvelopeVisible(e.target.checked);
+
+    // Workpiece (Phôi / Vật thao tác) + Ghost Tool Interaction Controls
+    const btnWpBox = document.getElementById('btn-add-wp-box');
+    if (btnWpBox) btnWpBox.onclick = () => this.stlManager.addPrimitiveBox(true);
+    const btnWpCyl = document.getElementById('btn-add-wp-cyl');
+    if (btnWpCyl) btnWpCyl.onclick = () => this.stlManager.addPrimitiveCylinder(true);
+    const btnWpStl = document.getElementById('btn-add-wp-stl');
+    const inpWpStl = document.getElementById('inp-workpiece-stl');
+    if (btnWpStl && inpWpStl) {
+      btnWpStl.onclick = () => inpWpStl.click();
+      inpWpStl.onchange = () => {
+        if (inpWpStl.files?.[0]) {
+          this.stlManager.importWorkpieceSTL(inpWpStl.files[0]);
+          inpWpStl.value = '';
+        }
+      };
+    }
+
+    const readGhostInputs = () => ({
+      x: parseFloat(document.getElementById('wp-ghost-x')?.value ?? 0) || 0,
+      y: parseFloat(document.getElementById('wp-ghost-y')?.value ?? 0) || 0,
+      z: parseFloat(document.getElementById('wp-ghost-z')?.value ?? 0) || 0,
+      roll: parseFloat(document.getElementById('wp-ghost-r')?.value ?? 180) || 0,
+      pitch: parseFloat(document.getElementById('wp-ghost-p')?.value ?? 0) || 0,
+      yaw: parseFloat(document.getElementById('wp-ghost-yaw')?.value ?? 0) || 0
+    });
+
+    const writeGhostInputs = (p) => {
+      const setWp = (id, v) => { const el = document.getElementById(id); if (el) el.value = Math.round((v ?? 0) * 10) / 10; };
+      setWp('wp-ghost-x', p.x);
+      setWp('wp-ghost-y', p.y);
+      setWp('wp-ghost-z', p.z);
+      setWp('wp-ghost-r', p.roll);
+      setWp('wp-ghost-p', p.pitch);
+      setWp('wp-ghost-yaw', p.yaw);
+    };
+
+    ['wp-ghost-x', 'wp-ghost-y', 'wp-ghost-z', 'wp-ghost-r', 'wp-ghost-p', 'wp-ghost-yaw'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener('input', () => {
+          this.robot?.setToolTargetGhostPose?.(readGhostInputs());
+        });
+      }
+    });
+
+    document.querySelectorAll('.wp-orient-btn').forEach(btn => {
+      btn.onclick = () => {
+        const parts = (btn.getAttribute('data-rpy') || '180,0,0').split(',').map(Number);
+        const cur = readGhostInputs();
+        cur.roll = parts[0] || 0;
+        cur.pitch = parts[1] || 0;
+        cur.yaw = parts[2] || 0;
+        writeGhostInputs(cur);
+        this.robot?.setToolTargetGhostPose?.(cur);
+      };
+    });
+
+    const btnGhostHide = document.getElementById('btn-wp-ghost-hide');
+    if (btnGhostHide) {
+      btnGhostHide.onclick = () => {
+        this.robot?.hideToolTargetGhost?.();
+        const box = document.getElementById('workpiece-tool-interact-box');
+        if (box) box.style.display = 'none';
+        if (this.selectedTargetType === 'tool_ghost') this.deselectPart();
+      };
+    }
+
+    const moveRobotToGhostIK = async () => {
+      const pose = readGhostInputs();
+      const tcpOff = [
+        this.robot.tcpOffset.x, this.robot.tcpOffset.y, this.robot.tcpOffset.z,
+        this.robot.tcpOffset.roll, this.robot.tcpOffset.pitch, this.robot.tcpOffset.yaw
+      ];
+      try {
+        const res = await fetch('/api/ik', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pose,
+            current_joints: this.robot.joints,
+            tcp_offset: tcpOff,
+            sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0]
+          })
+        });
+        const data = await res.json();
+        if (!data?.success || !Array.isArray(data.joint_angles)) {
+          this.toast?.(`⚠️ Vị trí/hướng Tool này nằm ngoài tầm với hoặc chạm giới hạn khớp!`, 'warning', 3200);
+          return false;
+        }
+        this.pushUndoState();
+        this.syncFromJoints(data.joint_angles);
+        return true;
+      } catch (e) {
+        this.toast?.('Lỗi giải IK: ' + e.message, 'error');
+        return false;
+      }
+    };
+
+    const btnMoveIK = document.getElementById('btn-wp-move-robot-ik');
+    if (btnMoveIK) btnMoveIK.onclick = () => moveRobotToGhostIK();
+
+    const solveGhostIKAtPose = async (pose, seedQ) => {
+      const tcpOff = [
+        this.robot.tcpOffset.x, this.robot.tcpOffset.y, this.robot.tcpOffset.z,
+        this.robot.tcpOffset.roll, this.robot.tcpOffset.pitch, this.robot.tcpOffset.yaw
+      ];
+      try {
+        const res = await fetch('/api/ik', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pose,
+            current_joints: seedQ,
+            tcp_offset: tcpOff,
+            sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0]
+          })
+        });
+        const data = await res.json();
+        return (data?.success && Array.isArray(data.joint_angles)) ? data.joint_angles : null;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const teachFromGhost = async (moveType) => {
+      const targetPose = readGhostInputs();
+      const act = document.getElementById('wp-interact-tool-action')?.value || 'none';
+      const autoApproach = !!document.getElementById('chk-wp-auto-approach')?.checked && act !== 'none';
+
+      // Solve target IK first so we know the exact target posture to seed the overhead approach
+      const targetQ = await solveGhostIKAtPose(targetPose, this.robot.joints);
+      if (!targetQ) {
+        this.toast?.('⚠️ Vị trí/hướng Tool này nằm ngoài tầm với hoặc chạm giới hạn khớp!', 'warning', 3200);
+        return;
+      }
+
+      // If auto-approach is enabled for a Pick/Place action, solve an overhead waypoint (+65/+45/+30 mm)
+      let aboveQ = null;
+      let usedLift = 0;
+      if (autoApproach) {
+        for (const dz of [65, 45, 30]) {
+          const candPose = { ...targetPose, z: Math.round((targetPose.z + dz) * 10) / 10 };
+          const q = await solveGhostIKAtPose(candPose, targetQ);
+          if (q) {
+            aboveQ = q;
+            usedLift = dz;
+            break;
+          }
+        }
+      }
+
+      this.pushUndoState();
+      if (aboveQ) {
+        // 1. Pre-Approach above the object (MoveJ) so the arm NEVER sweeps sideways into the object!
+        this.syncFromJoints(aboveQ);
+        this.trajectoryManager?.addWaypoint?.('MoveJ');
+        const preWp = this.trajectoryManager?.waypoints?.[this.trajectoryManager.waypoints.length - 1];
+        if (preWp) {
+          preWp.auto_approach = true;
+          preWp.note = `Chờ trên cao (+${usedLift}mm)`;
+          preWp.comment = preWp.note;
+        }
+      }
+
+      // 2. Descend cleanly from above (MoveL when Pre-Approach was added, otherwise chosen moveType)
+      this.syncFromJoints(targetQ);
+      this.trajectoryManager?.addWaypoint?.(aboveQ ? 'MoveL' : moveType);
+      const wps = this.trajectoryManager?.waypoints;
+      const lastWp = (Array.isArray(wps) && wps.length > 0) ? wps[wps.length - 1] : null;
+      const wpObj = (this.selectedTargetType === 'tool_ghost' && this.selectedPartIndex >= 0)
+        ? this.stlManager?.workcellObjects?.[this.selectedPartIndex]
+        : null;
+      if (lastWp && wpObj && wpObj.mesh) {
+        wpObj.mesh.updateMatrixWorld(true);
+        lastWp.workpiece_name = wpObj.name;
+        lastWp.workpiece_pose = {
+          px: Math.round(wpObj.mesh.position.x * 100) / 100,
+          py: Math.round(wpObj.mesh.position.y * 100) / 100,
+          pz: Math.round(wpObj.mesh.position.z * 100) / 100,
+          qx: wpObj.mesh.quaternion.x,
+          qy: wpObj.mesh.quaternion.y,
+          qz: wpObj.mesh.quaternion.z,
+          qw: wpObj.mesh.quaternion.w
+        };
+      }
+
+      // 3. Tool Action (Gripper / IO)
+      const tool = this.robot?.activeToolProfile || {};
+      if (act === 'close') {
+        this.trajectoryManager?.addGripperWaypoint?.('CLOSE');
+      } else if (act === 'open') {
+        this.trajectoryManager?.addGripperWaypoint?.('OPEN');
+      } else if (act === 'io_on') {
+        this.trajectoryManager?.addToolIOWaypoint?.(1, tool.actions?.on_label || '⚡ Bật Tool', tool.pin ?? 1, tool.actions?.dwell_ms ?? 300);
+      } else if (act === 'io_off') {
+        this.trajectoryManager?.addToolIOWaypoint?.(0, tool.actions?.off_label || '⏹ Tắt Tool', tool.pin ?? 1, tool.actions?.dwell_ms ?? 300);
+      }
+
+      // 4. Retract straight UP after grasping/releasing so the arm doesn't drag/swipe sideways!
+      if (aboveQ) {
+        this.syncFromJoints(aboveQ);
+        this.trajectoryManager?.addWaypoint?.('MoveL');
+        const retWp = this.trajectoryManager?.waypoints?.[this.trajectoryManager.waypoints.length - 1];
+        if (retWp) {
+          retWp.auto_approach = true;
+          retWp.note = `Nhấc thẳng (+${usedLift}mm)`;
+          retWp.comment = retWp.note;
+        }
+        this.syncFromJoints(targetQ);
+      }
+      this.trajectoryManager?.persistWaypoints?.();
+      this.trajectoryManager?.updateListUI?.();
+
+      this.toast?.(
+        aboveQ
+          ? `✅ Đã thêm chuỗi tiếp cận từ trên xuống (+${usedLift}mm) + ${act !== 'none' ? 'tác vụ Tool' : moveType}!`
+          : `✅ Đã thêm ${moveType} tới Phôi` + (act !== 'none' ? ' + tác vụ Tool!' : '!'),
+        'success',
+        2400
+      );
+    };
+
+    const btnTeachJ = document.getElementById('btn-wp-teach-movej');
+    const btnTeachL = document.getElementById('btn-wp-teach-movel');
+    const btnTeachC = document.getElementById('btn-wp-teach-movec');
+    if (btnTeachJ) btnTeachJ.onclick = () => teachFromGhost('MoveJ');
+    if (btnTeachL) btnTeachL.onclick = () => teachFromGhost('MoveL');
+    if (btnTeachC) btnTeachC.onclick = () => teachFromGhost('MoveC');
+
+    this._refreshWorkpieceToolActionOptions = () => {
+      const sel = document.getElementById('wp-interact-tool-action');
+      if (!sel) return;
+      const tool = this.robot?.activeToolProfile || {};
+      const cType = tool.control_type || 'none';
+      if (cType === 'servo_mm') {
+        sel.innerHTML = `
+          <option value="close">🔒 Đóng kẹp (Gắp vật)</option>
+          <option value="open">🔓 Mở kẹp (Thả vật)</option>
+          <option value="none">Không kèm tác vụ</option>
+        `;
+      } else if (cType === 'digital_io' || cType === 'spindle_io') {
+        const onLbl = tool.actions?.on_label || '⚡ Bật Tool';
+        const offLbl = tool.actions?.off_label || '⏹ Tắt Tool';
+        sel.innerHTML = `
+          <option value="io_on">${onLbl}</option>
+          <option value="io_off">${offLbl}</option>
+          <option value="none">Không kèm tác vụ</option>
+        `;
+      } else {
+        sel.innerHTML = '<option value="none">Không kèm tác vụ</option>';
+      }
+    };
+
+    this.selectWorkpieceForInteraction = (wcIndex) => {
+      const obj = this.stlManager?.workcellObjects?.[wcIndex];
+      if (!obj || !obj.mesh) return;
+      this._refreshWorkpieceToolActionOptions();
+      obj.mesh.updateMatrixWorld(true);
+      const bb = new THREE.Box3().setFromObject(obj.mesh);
+      const topCenter = new THREE.Vector3(
+        (bb.min.x + bb.max.x) * 0.5,
+        bb.max.y,
+        (bb.min.z + bb.max.z) * 0.5
+      );
+      const pose = {
+        x: Math.round(topCenter.x * 10) / 10,
+        y: Math.round(-topCenter.z * 10) / 10,
+        z: Math.round(topCenter.y * 10) / 10,
+        roll: 180,
+        pitch: 0,
+        yaw: 0
+      };
+      const ghost = this.robot?.showToolTargetGhost?.(pose);
+      if (ghost) {
+        this.selectedTargetType = 'tool_ghost';
+        this.selectedPartIndex = wcIndex;
+        this.robot.selectPart(-1);
+        const insp = document.getElementById('part-inspector-box');
+        if (insp) insp.style.display = 'none';
+        this.viewport.attachGizmoTo(ghost);
+      }
+      writeGhostInputs(pose);
+      const titleEl = document.getElementById('wp-interact-title');
+      if (titleEl) titleEl.textContent = `🎯 Tool tại: ${obj.name}`;
+      const box = document.getElementById('workpiece-tool-interact-box');
+      if (box) box.style.display = 'block';
+      this.toast?.(`🎯 Đã hiện Tool ảo tại "${obj.name}" — kéo/xoay hướng Tool rồi bấm Giải IK & +MoveJ/L/C!`, 'info', 2800);
+    };
   }
 
   /* --------- Operation Mode Safety Interlock (Mô Phỏng vs Thực Tế) --------- */

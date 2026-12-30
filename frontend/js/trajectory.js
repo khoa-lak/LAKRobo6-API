@@ -68,8 +68,10 @@ class TrajectoryManager {
 
     const btnCheckCol = document.getElementById('btn-check-collision');
     if (btnCheckCol) btnCheckCol.onclick = () => this.checkTrajectoryCollisionsUI();
+    const btnApproach = document.getElementById('btn-auto-approach');
+    if (btnApproach) btnApproach.onclick = () => this.autoWrapPickPlaceApproach({ liftMm: 65, silent: false });
     const btnAvoid = document.getElementById('btn-auto-avoid');
-    if (btnAvoid) btnAvoid.onclick = () => this.autoAvoidObstacles();
+    if (btnAvoid) btnAvoid.onclick = () => this.openAvoidanceOptionsPanel({ silentIfClear: false });
 
     const btnSaveTraj = document.getElementById('btn-save-trajectory');
     if (btnSaveTraj) btnSaveTraj.onclick = () => this.saveNamedTrajectory();
@@ -1024,12 +1026,121 @@ class TrajectoryManager {
     });
   }
 
+  /* --------- Shared Workpiece Pick & Place Controller (Sim + Real Hardware) --------- */
+  _wpReparentKeepWorld(child, newParent) {
+    if (!child || !newParent) return;
+    child.updateMatrixWorld(true);
+    newParent.updateMatrixWorld(true);
+    const rel = new THREE.Matrix4().multiplyMatrices(
+      new THREE.Matrix4().copy(newParent.matrixWorld).invert(),
+      child.matrixWorld
+    );
+    newParent.add(child);
+    rel.decompose(child.position, child.quaternion, child.scale);
+    child.updateMatrixWorld(true);
+  }
+
+  _wpPrepareForRun() {
+    window.stlManager?.restoreWorkpieceHomePoses?.();
+    this._wpHeld = null;
+    const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+    this._wpLastGripMm = window.app?.currentGripperMm ?? maxMm;
+  }
+
+  _wpAttachNearest(maxDistMm = 45) {
+    if (this._wpHeld || !window.stlManager?.workcellObjects || !this.robot?.tcpTarget) return;
+    this.robot.root.updateMatrixWorld(true);
+    const tcpPos = new THREE.Vector3();
+    this.robot.tcpTarget.getWorldPosition(tcpPos);
+
+    let toolCenter = null;
+    if (this.robot.mountedToolGroup && this.robot.mountedToolGroup.visible) {
+      const tBox = new THREE.Box3().setFromObject(this.robot.mountedToolGroup);
+      if (!tBox.isEmpty()) {
+        toolCenter = new THREE.Vector3();
+        tBox.getCenter(toolCenter);
+      }
+    }
+
+    const findBest = (onlyWorkpieces, limitMm) => {
+      let best = null;
+      let bestDist = limitMm;
+      for (const obj of window.stlManager.workcellObjects) {
+        if (!obj?.mesh) continue;
+        if (onlyWorkpieces && !obj.is_workpiece) continue;
+        obj.mesh.updateMatrixWorld(true);
+        const bb = new THREE.Box3().setFromObject(obj.mesh);
+        const dTcp = bb.distanceToPoint(tcpPos);
+        const dTool = toolCenter ? bb.distanceToPoint(toolCenter) : dTcp;
+        const d = Math.min(dTcp, dTool);
+        if (d <= bestDist) {
+          bestDist = d;
+          best = obj;
+        }
+      }
+      return best;
+    };
+
+    const best = findBest(true, maxDistMm) || findBest(false, 25);
+    if (best) {
+      this._wpReparentKeepWorld(best.mesh, this.robot.tcpTarget);
+      this._wpHeld = best;
+      window.serialUI?.logMessage?.('SYS', `🔗 Công cụ đã gắp/giữ phôi "${best.name}"`);
+      window.app?.toast?.(`🔗 Đã gắp phôi "${best.name}"`, 'info', 1400);
+    }
+  }
+
+  _wpDetachHeld() {
+    if (!this._wpHeld || !this._wpHeld.mesh || !this.robot?.scene) return;
+    this._wpReparentKeepWorld(this._wpHeld.mesh, this.robot.scene);
+    window.serialUI?.logMessage?.('SYS', `📤 Đã thả phôi "${this._wpHeld.name}"`);
+    window.app?.toast?.(`📤 Đã thả phôi "${this._wpHeld.name}"`, 'info', 1400);
+    this._wpHeld = null;
+  }
+
+  _wpOnGripperCommand(targetMm, stateStr = '') {
+    const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+    const prevMm = (this._wpLastGripMm !== undefined) ? this._wpLastGripMm : maxMm;
+    const st = String(stateStr || '').toUpperCase();
+    const isClose = st === 'CLOSE' || targetMm <= maxMm * 0.5 || targetMm < prevMm - 1.0;
+    const isOpen = st === 'OPEN' || targetMm >= maxMm - 1.0 || targetMm > prevMm + 1.0;
+    this._wpLastGripMm = targetMm;
+    if (isClose && !isOpen) {
+      this._wpAttachNearest(45);
+    } else if (isOpen) {
+      this._wpDetachHeld();
+    }
+  }
+
+  _wpOnToolIoCommand(val) {
+    const cat = String(this.robot?.activeToolProfile?.category || '').toLowerCase();
+    if (cat.includes('gripper') || cat.includes('vacuum') || cat.includes('pneumatic') || cat.includes('suction')) {
+      if (val) this._wpAttachNearest(45);
+      else this._wpDetachHeld();
+    }
+  }
+
   /* --------- WebSocket Real-Hardware Stream Progress Handlers --------- */
   handleStreamProgress(msg) {
     if (!this.isHardwareStreaming) return;
     const lbl = document.getElementById('stream-progress-label');
     if (lbl) {
       lbl.textContent = `⚡ ${msg.step}/${msg.total}`;
+    }
+    if (msg.phase === 'acked' && typeof msg.command === 'string') {
+      const cmd = msg.command.trim().toUpperCase();
+      if (cmd.startsWith('$GRIP,') && !cmd.startsWith('$GRIP,US') && cmd !== '$GRIP,OFF') {
+        const val = parseFloat(cmd.split(',')[1]);
+        if (!isNaN(val)) this._wpOnGripperCommand(val);
+      } else if (cmd.startsWith('M3')) {
+        this._wpOnGripperCommand(0, 'CLOSE');
+      } else if (cmd.startsWith('M5')) {
+        const maxMm = window.serialUI?.getMotorSettings?.().gripper_max_mm ?? 60;
+        this._wpOnGripperCommand(maxMm, 'OPEN');
+      } else if (cmd.startsWith('$IO,')) {
+        const parts = cmd.split(',');
+        if (parts.length >= 3) this._wpOnToolIoCommand(parseInt(parts[2], 10));
+      }
     }
     // NOTE: Do NOT snap 3D joints to msg.app_joints here (msg.app_joints is queued ahead in STM32's
     // 16-block lookahead buffer!). Instead, 3D robot animates smoothly at 60 FPS from live `hw_live_pose`
@@ -1064,6 +1175,7 @@ class TrajectoryManager {
     const wasStreaming = this.isHardwareStreaming;
     this.isHardwareStreaming = false;
     this.isPlaying = false;
+    this._wpDetachHeld();
     this._lastHighlightedWp = -1;
     if (window.serialUI) window.serialUI.isStreaming = false;
 
@@ -1114,24 +1226,32 @@ class TrajectoryManager {
       return;
     }
 
-    // Pre-flight self-collision (gripper <-> body), floor & obstacle check BEFORE simulation or real run!
+    // Pre-flight self-collision (gripper <-> body), floor, obstacle & workpiece check BEFORE simulation or real run!
     const colCheck = await this.runPreRunCollisionCheck({ silentIfSafe: true });
     if (colCheck && !colCheck.ok) {
       const summary = (colCheck.details || []).slice(0, 3).join('\n');
-      if (realMode) {
-        window.app?.toast?.('⛔ PHÁT HIỆN VA CHẠM — Đã khóa Chạy Thực Tế để bảo vệ tay máy & tay gắp!', 'error', 4500);
+      const obsNames = new Set();
+      (colCheck.data?.segments || []).forEach(s => (s.colliding_obstacles || []).forEach(n => obsNames.add(n)));
+      const hasAvoidableObs = Array.from(obsNames).some(n => n !== 'Sàn máy (Z)' && !String(n).startsWith('Tự va chạm:'));
+
+      // Propose interactive ranked avoidance options WITH 3D hover preview (user clicks to choose!)
+      if (hasAvoidableObs) {
+        await this.openAvoidanceOptionsPanel({ silentIfClear: true, blockedRealMode: realMode, colData: colCheck.data });
         return;
       }
-      const proceedInspect = confirm(
-        `⛔ PHÁT HIỆN VA CHẠM (Tay gắp / Thân máy / Sàn / Vật cản):\n` +
-        `${summary}\n\n` +
-        `Các khâu va chạm đã được tô ĐỎ trên 3D.\n` +
-        `Bấm HỦY (Cancel) để dừng lại chỉnh sửa, hoặc OK nếu bạn chỉ muốn chạy thử để quan sát điểm va chạm.`
+
+      const fixTips = this._buildCollisionFixTips(colCheck.data);
+      const tipHtml = fixTips.length ? `<div style="margin-top:4px;font-size:10.5px;opacity:0.9;">💡 ${fixTips.join('<br>💡 ')}</div>` : '';
+      this.showCollisionReport(
+        'danger',
+        `⛔ <b>${realMode ? 'Đã khóa Chạy Thực Tế' : 'Đã chặn Mô Phỏng'} do va chạm:</b><br>${summary.replace(/\n/g, '<br>')}${tipHtml}`
       );
-      if (!proceedInspect) {
-        window.app?.toast?.('⛔ Đã dừng mô phỏng do phát hiện va chạm!', 'warning', 3000);
-        return;
-      }
+      window.app?.toast?.(
+        realMode ? '⛔ Đã khóa Chạy Thực Tế — phát hiện va chạm!' : '⛔ Đã chặn Mô Phỏng — phát hiện va chạm!',
+        'error',
+        4500
+      );
+      return;
     }
 
     if (realMode) {
@@ -1150,6 +1270,7 @@ class TrajectoryManager {
 
       // Unified ACK-synchronized hardware streaming (pauses M114 polling, checks Soft Limits, discretizes MoveL/MoveC!)
       const defaultSpeed = window.serialUI.getMotorSettings().speed || 100;
+      this._wpPrepareForRun();
       this.isPlaying = true;
       this.isHardwareStreaming = true;
       window.serialUI.isStreaming = true;
@@ -1184,22 +1305,14 @@ class TrajectoryManager {
     // --- 3D Simulation Mode (Instant cached MoveJ / MoveL / MoveC playback!) ---
     const avoidCfg = this.getAvoidanceSettings();
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
-    const hasObstacles = obstacles.length > 0;
-    const motionCount = this.waypoints.filter(w => Array.isArray(w.joints)).length;
+    const workpieces = window.stlManager ? window.stlManager.getWorkcellWorkpiecesAABB() : [];
+    const hasCollidable = obstacles.length > 0 || workpieces.length > 0;
     const alreadyAvoided = this.waypoints.some(w => this.isAutoAvoidWaypoint(w));
-    const avoidSig = JSON.stringify({ p: this._computeProgramSignature(24), obs: obstacles, cfg: avoidCfg });
-    if (
-      avoidCfg.auto_avoid_on_sim &&
-      motionCount >= 2 &&
-      this._avoidVerifiedSig !== avoidSig &&
-      (hasObstacles ? !alreadyAvoided : alreadyAvoided)
-    ) {
-      const ok = await this.autoAvoidObstacles({ silentIfClear: true });
-      if (!ok) return;
-      this._avoidVerifiedSig = JSON.stringify({ p: this._computeProgramSignature(24), obs: obstacles, cfg: avoidCfg });
-    } else {
-      this._avoidVerifiedSig = avoidSig;
+    if (avoidCfg.auto_avoid_on_sim && !hasCollidable && alreadyAvoided) {
+      this.waypoints = this.waypoints.filter(w => !this.isAutoAvoidWaypoint(w));
+      this.updateListUI();
     }
+    this._avoidVerifiedSig = JSON.stringify({ p: this._computeProgramSignature(24), obs: obstacles, wps: workpieces, cfg: avoidCfg });
 
     let planned = null;
     try {
@@ -1235,8 +1348,39 @@ class TrajectoryManager {
     const segByToIdx = new Map();
     (planned?.segments || []).forEach(seg => segByToIdx.set(seg.to_index, seg));
 
+    this._wpPrepareForRun();
     this.isPlaying = true;
     if (btnSim) btnSim.innerText = '⏹ Dừng Mô Phỏng';
+
+    // If the robot starts low / far from waypoint #1 and #1 is a low pick point, lift/approach vertically over #1 first!
+    const firstMotion = this.waypoints.find(w => Array.isArray(w.joints));
+    if (firstMotion && this.waypoints[0] === firstMotion && firstMotion.auto_approach !== true) {
+      const fPose = firstMotion.cartesian;
+      if (fPose && typeof fPose.z === 'number' && fPose.z < 120) {
+        const savedQ = [...this.robot.joints];
+        const curTcp = this.robot.getTCPWorldPose();
+        const distStart = Math.hypot((curTcp.x || 0) - fPose.x, (curTcp.y || 0) - fPose.y);
+        if (distStart > 45 && (curTcp.z || 0) < fPose.z + 120) {
+          const liftZ = Math.round((fPose.z + 65) * 10) / 10;
+          try {
+            const res = await fetch('/api/ik', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                pose: { x: fPose.x, y: fPose.y, z: liftZ, ...(firstMotion.orientation || { roll: 180, pitch: 0, yaw: 0 }) },
+                current_joints: firstMotion.joints,
+                tcp_offset: this._getTcpOffsetArray(),
+                sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0]
+              })
+            });
+            const data = await res.json();
+            if (this.isPlaying && data?.success && Array.isArray(data.joint_angles)) {
+              await this.animateInterpolation(savedQ, data.joint_angles);
+            }
+          } catch (_) {}
+        }
+      }
+    }
 
     for (let i = 0; i < this.waypoints.length; i++) {
       if (!this.isPlaying) break;
@@ -1271,8 +1415,10 @@ class TrajectoryManager {
           };
           requestAnimationFrame(tick);
         });
+        this._wpOnGripperCommand(targetMm, wp.state || '');
       } else if (String(wp.type || '').toUpperCase() === 'SETIO') {
         window.serialUI?.logMessage?.('SYS', `[SIM] ${wp.label || 'Tool IO'} (Pin ${wp.pin || 1} = ${wp.value ? 1 : 0})`);
+        this._wpOnToolIoCommand(wp.value);
         await new Promise(r => setTimeout(r, Math.min(400, wp.dwell_ms ?? 250)));
       } else if (String(wp.type || '').toUpperCase() === 'WAIT') {
         const ms = Math.max(0, wp.delay_ms || 0);
@@ -1280,6 +1426,7 @@ class TrajectoryManager {
       }
     }
 
+    this._wpDetachHeld();
     this.isPlaying = false;
     if (btnSim) btnSim.innerText = '▶ Chạy Mô Phỏng';
     document.querySelectorAll('.waypoint-card').forEach(el => el.classList.remove('active'));
@@ -1406,164 +1553,638 @@ class TrajectoryManager {
     }
   }
 
-  isAutoAvoidWaypoint(wp) {
-    return !!(wp && (wp.auto_avoid === true || wp.note === 'Né vật cản' || wp.comment === 'Né vật cản'));
+  async autoWrapPickPlaceApproach({ liftMm = 65, silent = false } = {}) {
+    const isActionWp = (w) => {
+      const t = String(w?.type || '').toUpperCase();
+      return t === 'GRIPPER' || t === 'SETIO' || t === 'IO' || t === 'TOOL_IO';
+    };
+    const getPose = (w) => {
+      if (w?.cartesian && w?.orientation) return { ...w.cartesian, ...w.orientation };
+      if (!Array.isArray(w?.joints)) return null;
+      const saved = [...this.robot.joints];
+      this.robot.setJointAngles(w.joints);
+      const p = this.robot.getTCPWorldPose();
+      this.robot.setJointAngles(saved);
+      return p;
+    };
+    const isAbovePose = (candWp, basePose) => {
+      if (!candWp || !Array.isArray(candWp.joints) || !basePose) return false;
+      const cp = getPose(candWp);
+      if (!cp) return false;
+      const dxy = Math.hypot((cp.x || 0) - (basePose.x || 0), (cp.y || 0) - (basePose.y || 0));
+      return dxy <= 28 && ((cp.z || 0) - (basePose.z || 0)) >= 25;
+    };
+    const solveAboveIK = async (basePose, seedQ) => {
+      const tcpOff = this._getTcpOffsetArray();
+      const simOff = this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0];
+      for (const dz of [liftMm, 45, 30]) {
+        const pose = {
+          x: basePose.x, y: basePose.y, z: Math.round((basePose.z + dz) * 10) / 10,
+          roll: basePose.roll ?? 180, pitch: basePose.pitch ?? 0, yaw: basePose.yaw ?? 0
+        };
+        try {
+          const res = await fetch('/api/ik', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pose, current_joints: seedQ, tcp_offset: tcpOff, sim_home_offsets: simOff })
+          });
+          const data = await res.json();
+          if (data?.success && Array.isArray(data.joint_angles)) {
+            return { joints: data.joint_angles, pose, lift: dz };
+          }
+        } catch (_) {}
+      }
+      return null;
+    };
+
+    const out = [];
+    let added = 0;
+    const savedJoints = [...this.robot.joints];
+    const wps = this.waypoints;
+    let i = 0;
+    while (i < wps.length) {
+      const w = wps[i];
+      if (!Array.isArray(w.joints)) {
+        out.push(w);
+        i++;
+        continue;
+      }
+
+      // Collect consecutive tool actions immediately following this motion waypoint (e.g. Gripper CLOSE/OPEN)
+      let actEnd = i + 1;
+      while (actEnd < wps.length && isActionWp(wps[actEnd])) actEnd++;
+      const hasAction = actEnd > i + 1;
+
+      if (!hasAction) {
+        out.push(w);
+        i++;
+        continue;
+      }
+
+      const basePose = getPose(w);
+      const prevMotion = [...out].reverse().find(x => Array.isArray(x.joints));
+      const nextMotion = (actEnd < wps.length && Array.isArray(wps[actEnd].joints)) ? wps[actEnd] : null;
+      const isSameSpot = (m) => {
+        if (!m || !Array.isArray(m.joints)) return false;
+        let maxD = 0;
+        for (let k = 0; k < 6; k++) maxD = Math.max(maxD, Math.abs((m.joints[k] || 0) - (w.joints[k] || 0)));
+        return maxD < 2.0;
+      };
+      // If tool is already sitting right there just gripping/releasing in place without moving away, skip auto-wrap!
+      if ((prevMotion && isSameSpot(prevMotion)) && (!nextMotion || isSameSpot(nextMotion))) {
+        out.push(w);
+        for (let j = i + 1; j < actEnd; j++) out.push(wps[j]);
+        i = actEnd;
+        continue;
+      }
+      const needPre = !isAbovePose(prevMotion, basePose) && !(prevMotion && isSameSpot(prevMotion));
+      const needPost = !isAbovePose(nextMotion, basePose) && !(nextMotion && isSameSpot(nextMotion));
+
+      const above = (needPre || needPost) ? await solveAboveIK(basePose, w.joints) : null;
+      const spd = w.speed || window.serialUI?.getMotorSettings?.().speed || 100;
+
+      if (above && needPre) {
+        added++;
+        out.push({
+          id: Date.now() + added * 10 + 1,
+          type: 'MoveJ',
+          joints: above.joints,
+          cartesian: { x: above.pose.x, y: above.pose.y, z: above.pose.z },
+          orientation: { roll: above.pose.roll, pitch: above.pose.pitch, yaw: above.pose.yaw },
+          speed: spd,
+          auto_approach: true,
+          note: `Chờ trên cao (+${above.lift}mm)`,
+          comment: `Chờ trên cao (+${above.lift}mm)`
+        });
+      }
+
+      // Descend from above using MoveL for clean vertical motion (or keep MoveJ if no pre-approach added)
+      out.push(above && needPre ? { ...w, type: 'MoveL' } : w);
+      for (let j = i + 1; j < actEnd; j++) out.push(wps[j]);
+
+      if (above && needPost) {
+        added++;
+        out.push({
+          id: Date.now() + added * 10 + 2,
+          type: 'MoveL',
+          joints: above.joints,
+          cartesian: { x: above.pose.x, y: above.pose.y, z: above.pose.z },
+          orientation: { roll: above.pose.roll, pitch: above.pose.pitch, yaw: above.pose.yaw },
+          speed: spd,
+          auto_approach: true,
+          note: `Nhấc thẳng (+${above.lift}mm)`,
+          comment: `Nhấc thẳng (+${above.lift}mm)`
+        });
+      }
+
+      i = actEnd;
+    }
+
+    this.robot.setJointAngles(savedJoints);
+    if (added > 0) {
+      this.waypoints = out;
+      this.editingIndex = -1;
+      this.updateListUI();
+      await this.generateAndShowCodePreview();
+      this.showCollisionReport(
+        'safe',
+        `⬆ Đã bổ sung <b>${added} điểm tiếp cận / nhấc thẳng từ trên xuống</b> cho các bước gắp–thả để tránh quẹt ngang object!`
+      );
+      if (!silent) window.app?.toast?.(`⬆ Đã thêm ${added} điểm tiếp cận từ trên xuống!`, 'success', 2800);
+    } else if (!silent) {
+      window.app?.toast?.('Các điểm gắp/thả hiện tại đã có tiếp cận từ trên xuống (hoặc không tìm được điểm trên cao).', 'info', 2600);
+    }
+    return added;
   }
 
-  async autoAvoidObstacles(opts = {}) {
-    const silentIfClear = !!opts.silentIfClear;
+  /* --------- Interactive Avoidance Options Panel with 3D Hover Preview --------- */
+  clearCandidatePreview3D() {
+    const scene = this.robot?.scene;
+    if (!scene || !this._avoidPreviewGroup) return;
+    scene.remove(this._avoidPreviewGroup);
+    this._avoidPreviewGroup.traverse(o => {
+      o.geometry?.dispose?.();
+      if (o.material) {
+        if (Array.isArray(o.material)) o.material.forEach(m => m.dispose?.());
+        else o.material.dispose?.();
+      }
+    });
+    this._avoidPreviewGroup = null;
+  }
+
+  previewCandidatePath3D(previewPoints, viaPoints = []) {
+    const scene = this.robot?.scene;
+    if (!scene || typeof THREE === 'undefined' || !Array.isArray(previewPoints) || previewPoints.length < 2) return;
+    this.clearCandidatePreview3D();
+    const grp = new THREE.Group();
+    grp.name = 'Avoidance_Candidate_Preview';
+
+    const pts = previewPoints.map(p => new THREE.Vector3(p[0], p[2], -p[1]));
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tubeGeo = new THREE.TubeGeometry(curve, Math.max(20, pts.length * 2), 2.8, 8, false);
+    const tubeMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.92, depthTest: false });
+    const tube = new THREE.Mesh(tubeGeo, tubeMat);
+    tube.renderOrder = 998;
+    grp.add(tube);
+
+    const sphereGeo = new THREE.SphereGeometry(6.5, 14, 14);
+    const sphereMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.95, depthTest: false });
+    (viaPoints || []).forEach(v => {
+      const m = new THREE.Mesh(sphereGeo, sphereMat);
+      m.position.set(v[0], v[2], -v[1]);
+      m.renderOrder = 999;
+      grp.add(m);
+    });
+
+    scene.add(grp);
+    this._avoidPreviewGroup = grp;
+  }
+
+  closeAvoidanceOptionsPanel() {
+    this.clearCandidatePreview3D();
+    const panel = document.getElementById('avoid-options-panel');
+    if (panel) {
+      panel.style.display = 'none';
+      panel.innerHTML = '';
+    }
+    this._avoidPendingQueue = [];
+  }
+
+  async openAvoidanceOptionsPanel({ silentIfClear = false, blockedRealMode = false, colData = null } = {}) {
+    const panel = document.getElementById('avoid-options-panel');
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
+    const workpieces = window.stlManager ? window.stlManager.getWorkcellWorkpiecesAABB() : [];
+    const allNames = [...obstacles, ...workpieces].map(o => o.name);
 
     const baseWaypoints = this.waypoints.filter(w => !this.isAutoAvoidWaypoint(w));
     const removedAvoidCount = this.waypoints.length - baseWaypoints.length;
 
-    if (obstacles.length === 0) {
+    if (obstacles.length === 0 && workpieces.length === 0) {
+      this.closeAvoidanceOptionsPanel();
       this.robot.clearCollisionHighlight?.();
       if (removedAvoidCount > 0) {
         this.waypoints = baseWaypoints;
         this.updateListUI();
         await this.generateAndShowCodePreview();
-        this.showCollisionReport(
-          'safe',
-          `✅ Không còn vật cản — đã gỡ <b>${removedAvoidCount} điểm né vật cản</b> và trả về quỹ đạo ban đầu.`
-        );
-        if (!silentIfClear) {
-          window.app?.toast?.(`Đã gỡ ${removedAvoidCount} điểm né và khôi phục quỹ đạo ban đầu`, 'success');
-        }
-        return true;
+        this.showCollisionReport('safe', `✅ Không còn vật cản — đã gỡ <b>${removedAvoidCount} điểm né</b> và trả về quỹ đạo gốc.`);
+      } else if (!silentIfClear) {
+        this.showCollisionReport('safe', 'Chưa có vật cản hoặc object nào để né.');
+        window.app?.toast?.('Chưa có vật cản hoặc object nào trong Workcell', 'info');
       }
-      if (!silentIfClear) {
-        this.showCollisionReport('safe', 'Chưa có vật cản nào để né. Thêm hộp cản, trụ cản hoặc STL ở mục Vật Cản.');
-        window.app?.toast?.('Chưa có vật cản nào trong Workcell', 'info');
-      }
-      return false;
+      return;
     }
 
-    const motionIndices = [];
-    baseWaypoints.forEach((wp, idx) => {
-      if (wp.joints) motionIndices.push(idx);
-    });
-    if (motionIndices.length < 2) {
-      if (!silentIfClear) {
-        window.app?.toast?.('Cần ít nhất 2 điểm chuyển động để tính đường né vật cản!', 'warning');
-      }
-      return false;
-    }
-
-    const tcpOff = this._getTcpOffsetArray();
     const avoidCfg = this.getAvoidanceSettings();
+    const tcpOff = this._getTcpOffsetArray();
     const linkRadii = this.getEstimatedLinkRadii();
+    const wpSegObsMap = this._computeWorkpieceAvoidanceStates(baseWaypoints, workpieces);
 
+    // Map colliding segment (from_id -> to_id) if check_trajectory_collision flagged it so we guarantee options!
+    const colPairKeys = new Set();
+    if (Array.isArray(colData?.segments)) {
+      colData.segments.forEach(s => {
+        const wa = this.waypoints[s.from_index];
+        const wb = this.waypoints[s.to_index];
+        if (wa && wb) colPairKeys.add(`${wa.id}->${wb.id}`);
+      });
+    }
+
+    // Find every segment in baseWaypoints that actually collides & has alternative options
+    const pendingSegments = [];
     const btnAvoid = document.getElementById('btn-auto-avoid');
     const origBtnText = btnAvoid ? btnAvoid.innerText : '';
     if (btnAvoid) {
       btnAvoid.disabled = true;
-      btnAvoid.innerText = '⏳ Đang tính RRT...';
+      btnAvoid.innerText = '⏳ Đang tìm phương án...';
     }
 
     try {
-      const newWaypoints = [];
-      let addedAvoidPoints = 0;
-
       for (let i = 0; i < baseWaypoints.length; i++) {
         const wp = baseWaypoints[i];
-        newWaypoints.push(wp);
-
-        if (!wp.joints) continue;
+        if (!Array.isArray(wp.joints)) continue;
         let nextMotionIdx = -1;
         for (let k = i + 1; k < baseWaypoints.length; k++) {
-          if (baseWaypoints[k].joints) {
+          if (Array.isArray(baseWaypoints[k].joints)) {
             nextMotionIdx = k;
             break;
           }
         }
         if (nextMotionIdx === -1) continue;
-
         const wpNext = baseWaypoints[nextMotionIdx];
-        const res = await fetch('/api/plan_avoidance', {
+
+        // Skip stationary / in-place grip-release spots!
+        let maxDiff = 0;
+        for (let j = 0; j < 6; j++) maxDiff = Math.max(maxDiff, Math.abs((wpNext.joints[j] || 0) - (wp.joints[j] || 0)));
+        if (maxDiff < 2.0) continue;
+
+        const forceForThisSeg = colPairKeys.has(`${wp.id}->${wpNext.id}`);
+        const segObstacles = [...obstacles, ...(wpSegObsMap.get(i) || [])];
+        const res = await fetch('/api/plan_avoidance_alternatives', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             start_joints: wp.joints,
             goal_joints: wpNext.joints,
-            obstacles: obstacles,
+            obstacles: segObstacles,
             dh_table: this.robot.dhTable,
             tcp_offset: tcpOff,
             sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
             safety_margin_mm: avoidCfg.safety_margin_mm,
             link_radii: linkRadii,
-            max_iters: avoidCfg.max_iters,
-            time_budget_sec: avoidCfg.time_budget_sec,
-            floor_z_mm: avoidCfg.floor_z_mm
+            max_iters: Math.min(avoidCfg.max_iters || 1400, 1400),
+            time_budget_sec: 2.0,
+            floor_z_mm: avoidCfg.floor_z_mm,
+            force_alternatives: forceForThisSeg
           })
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (!data.success) {
-          this.showCollisionReport('danger', `⚠️ Đoạn #${i + 1} → #${nextMotionIdx + 1}: ${data.message}`);
-          window.app?.toast?.(`Đoạn #${i + 1}→#${nextMotionIdx + 1}: ${data.message}`, 'error', 3600);
-          return false;
-        }
-        if (!data.direct_clear && data.path && data.path.length > 2) {
-          const savedJoints = [...this.robot.joints];
-          const avoidSpeed = wp.speed || window.serialUI?.getMotorSettings?.().speed || 100;
-          for (let p = 1; p < data.path.length - 1; p++) {
-            addedAvoidPoints++;
-            const avoidQ = data.path[p];
-            this.robot.setJointAngles(avoidQ);
-            const tcpPose = this.robot.getTCPWorldPose();
-            newWaypoints.push({
-              id: Date.now() + addedAvoidPoints,
-              type: 'MoveJ',
-              joints: avoidQ,
-              cartesian: { x: tcpPose.x, y: tcpPose.y, z: tcpPose.z },
-              orientation: { roll: tcpPose.roll, pitch: tcpPose.pitch, yaw: tcpPose.yaw },
-              speed: avoidSpeed,
-              auto_avoid: true,
-              note: 'Né vật cản',
-              comment: 'Né vật cản'
-            });
-          }
-          this.robot.setJointAngles(savedJoints);
+        if (!data.direct_clear && data.success && Array.isArray(data.alternatives) && data.alternatives.length > 0) {
+          pendingSegments.push({
+            fromBaseIdx: i,
+            toBaseIdx: nextMotionIdx,
+            fromWpId: wp.id,
+            toWpId: wpNext.id,
+            speed: wp.speed || window.serialUI?.getMotorSettings?.().speed || 100,
+            alternatives: data.alternatives,
+            obsLabel: allNames.join(', ')
+          });
+        } else if (!data.success && !data.direct_clear) {
+          pendingSegments.push({
+            fromBaseIdx: i,
+            toBaseIdx: nextMotionIdx,
+            fromWpId: wp.id,
+            toWpId: wpNext.id,
+            errorMsg: data.message,
+            alternatives: []
+          });
         }
       }
-
-      const obsNames = obstacles.map(o => o.name).join(', ');
-      this.robot.clearCollisionHighlight?.();
-      this.waypoints = newWaypoints;
-      this.editingIndex = -1;
-      if (addedAvoidPoints > 0) {
-        this.updateListUI();
-        await this.generateAndShowCodePreview();
-        this.showCollisionReport(
-          'warn',
-          `🛡 Đã quét ${obstacles.length} vật cản (${obsNames}) và sinh <b>${addedAvoidPoints} điểm MoveJ</b> né an toàn. Đường tránh hiển thị màu vàng trên 3D.`
-        );
-        if (!silentIfClear) {
-          window.app?.toast?.(`Đã sinh ${addedAvoidPoints} điểm né vật cản an toàn`, 'success');
-        }
-      } else {
-        this.updateListUI();
-        await this.generateAndShowCodePreview();
-        this.showCollisionReport(
-          'safe',
-          `✅ Quét ${obstacles.length} vật cản (${obsNames}): đường đi thông thoáng, không va chạm.`
-        );
-        if (!silentIfClear) {
-          window.app?.toast?.('Đường đi hiện tại thông thoáng!', 'success');
-        }
-      }
-      return true;
     } catch (err) {
-      this.showCollisionReport('danger', `⛔ Lỗi tính toán né vật cản: ${err.message}`);
-      window.app?.toast?.('Lỗi né vật cản: ' + err.message, 'error');
-      return false;
+      window.app?.toast?.('Lỗi tính phương án né: ' + err.message, 'error');
+      this.showCollisionReport('danger', `⛔ Lỗi tính phương án né: ${err.message}`);
+      return;
     } finally {
       if (btnAvoid) {
         btnAvoid.disabled = false;
-        btnAvoid.innerText = origBtnText || '🛡 Né vật cản';
+        btnAvoid.innerText = origBtnText || '🛡 Né cản';
       }
     }
+
+    if (pendingSegments.length === 0) {
+      this.closeAvoidanceOptionsPanel();
+      if (colData?.colliding) {
+        const fixTips = this._buildCollisionFixTips(colData);
+        this.showCollisionReport('danger', `⛔ <b>Phát hiện va chạm</b> nhưng chưa sinh được phương án né.<br>${fixTips.map(t => `💡 ${t}`).join('<br>')}`);
+      } else {
+        this.robot.clearCollisionHighlight?.();
+        if (!silentIfClear) {
+          this.showCollisionReport('safe', `✅ Quét ${allNames.length} vật thể (${allNames.join(', ')}): đường đi thông thoáng, không cần né.`);
+          window.app?.toast?.('Đường đi hiện tại đã thông thoáng!', 'success');
+        }
+      }
+      return;
+    }
+
+    this._avoidPendingQueue = pendingSegments;
+    this._avoidBlockedRealMode = !!blockedRealMode;
+    this._avoidQueueTotal = pendingSegments.length;
+    this._renderCurrentAvoidanceOptionCard();
+  }
+
+  _renderCurrentAvoidanceOptionCard() {
+    const panel = document.getElementById('avoid-options-panel');
+    if (!panel) return;
+    this.clearCandidatePreview3D();
+
+    if (!Array.isArray(this._avoidPendingQueue) || this._avoidPendingQueue.length === 0) {
+      panel.style.display = 'none';
+      panel.innerHTML = '';
+      this.robot.clearCollisionHighlight?.();
+      this.showCollisionReport(
+        'safe',
+        `✅ Đã áp dụng phương án né bạn chọn! Đường né hiển thị màu vàng trên 3D.` +
+          (this._avoidBlockedRealMode ? `<br>Hãy kiểm tra đường vàng rồi bấm <b>Chạy Thực Tế</b> lại.` : '')
+      );
+      window.app?.toast?.('✅ Đã cập nhật quỹ đạo né an toàn bạn đã chọn!', 'success', 3200);
+      return;
+    }
+
+    const seg = this._avoidPendingQueue[0];
+    const stepNum = (this._avoidQueueTotal || 1) - this._avoidPendingQueue.length + 1;
+    const totalSteps = this._avoidQueueTotal || 1;
+    panel.style.display = 'flex';
+
+    if (!seg.alternatives || seg.alternatives.length === 0) {
+      panel.innerHTML = `
+        <div class="avoid-options-header">
+          <span>⚠️ Đoạn #${seg.fromBaseIdx + 1} → #${seg.toBaseIdx + 1} (${stepNum}/${totalSteps})</span>
+          <button type="button" class="btn" id="btn-close-avoid-panel" style="padding:1px 6px;font-size:10px;">✕ Đóng</button>
+        </div>
+        <div class="avoid-option-desc" style="color:#fecaca;">${seg.errorMsg || 'Không tìm được đường né khả thi cho đoạn này.'}</div>
+      `;
+      document.getElementById('btn-close-avoid-panel')?.addEventListener('click', () => this.closeAvoidanceOptionsPanel());
+      return;
+    }
+
+    const cardsHtml = seg.alternatives.map((alt, idx) => `
+      <div class="avoid-option-card" data-alt-idx="${idx}">
+        <div class="avoid-option-top">
+          <span>${alt.title}</span>
+          <span class="avoid-option-badge">${alt.badge || 'An toàn'}</span>
+        </div>
+        <div class="avoid-option-desc">${alt.description || ''}</div>
+        <div class="avoid-option-meta">
+          <span>+${alt.extra_points} điểm</span>
+          <span>Zmax: ${alt.max_z_mm}mm</span>
+          <span>Hở: ${alt.min_clearance_mm}mm</span>
+          <span>Quay: ${alt.joint_travel_deg}°</span>
+        </div>
+      </div>
+    `).join('');
+
+    const hasPrevAvoid = this.waypoints.some(w => this.isAutoAvoidWaypoint(w));
+    panel.innerHTML = `
+      <div class="avoid-options-header">
+        <span>🔀 Chọn đường né #${seg.fromBaseIdx + 1}→#${seg.toBaseIdx + 1} (${stepNum}/${totalSteps})</span>
+        <button type="button" class="btn" id="btn-close-avoid-panel" style="padding:1px 6px;font-size:10px;">✕ Hủy</button>
+      </div>
+      <div class="avoid-options-hint">Di chuột vào từng phương án để xem trước 3D · Bấm để chọn</div>
+      ${cardsHtml}
+      ${hasPrevAvoid ? `<button type="button" class="btn" id="btn-revert-avoid-orig" style="margin-top:2px;justify-content:center;font-size:10px;padding:3px 6px;">↩ Gỡ các điểm né cũ (về quỹ đạo gốc)</button>` : ''}
+    `;
+
+    document.getElementById('btn-close-avoid-panel')?.addEventListener('click', () => this.closeAvoidanceOptionsPanel());
+    document.getElementById('btn-revert-avoid-orig')?.addEventListener('click', async () => {
+      this.waypoints = this.waypoints.filter(w => !this.isAutoAvoidWaypoint(w));
+      this.closeAvoidanceOptionsPanel();
+      this.updateListUI();
+      await this.generateAndShowCodePreview();
+      window.app?.toast?.('↩ Đã gỡ các điểm né và trả về quỹ đạo gốc.', 'info');
+    });
+
+    panel.querySelectorAll('.avoid-option-card').forEach(card => {
+      const idx = parseInt(card.getAttribute('data-alt-idx'), 10);
+      const alt = seg.alternatives[idx];
+      if (!alt) return;
+      card.addEventListener('mouseenter', () => {
+        this.previewCandidatePath3D(alt.preview_points, alt.via_points);
+      });
+      card.addEventListener('mouseleave', () => {
+        this.clearCandidatePreview3D();
+      });
+      card.addEventListener('click', async () => {
+        await this._commitAvoidanceOption(seg, alt);
+      });
+    });
+
+    // Show the first recommended option's preview immediately so user sees something helpful right away
+    const first = seg.alternatives[0];
+    if (first) this.previewCandidatePath3D(first.preview_points, first.via_points);
+  }
+
+  async _commitAvoidanceOption(seg, alt) {
+    // Replace any existing auto_avoid points strictly between fromWpId and toWpId
+    const startIdx = this.waypoints.findIndex(w => w.id === seg.fromWpId);
+    const endIdx = this.waypoints.findIndex(w => w.id === seg.toWpId);
+    if (startIdx < 0 || endIdx <= startIdx) {
+      this.closeAvoidanceOptionsPanel();
+      return;
+    }
+
+    const savedJoints = [...this.robot.joints];
+    const insertItems = [];
+    const note = alt.strategy === 'overhead_top_down'
+      ? 'Vòng từ trên xuống'
+      : (alt.strategy === 'side_bypass' ? 'Vòng ngang né vật cản' : 'Né vật cản');
+
+    for (let p = 1; p < alt.path.length - 1; p++) {
+      const avoidQ = alt.path[p];
+      this.robot.setJointAngles(avoidQ);
+      const tcpPose = this.robot.getTCPWorldPose();
+      insertItems.push({
+        id: Date.now() + p * 7 + Math.floor(Math.random() * 100),
+        type: 'MoveJ',
+        joints: avoidQ,
+        cartesian: { x: tcpPose.x, y: tcpPose.y, z: tcpPose.z },
+        orientation: { roll: tcpPose.roll, pitch: tcpPose.pitch, yaw: tcpPose.yaw },
+        speed: seg.speed || 100,
+        auto_avoid: true,
+        note,
+        comment: note
+      });
+    }
+    this.robot.setJointAngles(savedJoints);
+
+    const middleKept = this.waypoints.slice(startIdx + 1, endIdx).filter(w => !this.isAutoAvoidWaypoint(w));
+    this.waypoints = [
+      ...this.waypoints.slice(0, startIdx + 1),
+      ...insertItems,
+      ...middleKept,
+      ...this.waypoints.slice(endIdx)
+    ];
+    this.editingIndex = -1;
+    this.clearCandidatePreview3D();
+    this.updateListUI();
+    await this.generateAndShowCodePreview();
+
+    this._avoidPendingQueue.shift();
+    this._renderCurrentAvoidanceOptionCard();
+  }
+
+  isAutoAvoidWaypoint(wp) {
+    return !!(wp && (wp.auto_avoid === true || wp.note === 'Né vật cản' || wp.comment === 'Né vật cản'));
+  }
+
+  _buildCollisionFixTips(colData) {
+    const tips = [];
+    const obsSet = new Set();
+    (colData?.segments || []).forEach(s => (s.colliding_obstacles || []).forEach(o => obsSet.add(String(o))));
+    const list = Array.from(obsSet);
+    if (list.includes('Sàn máy (Z)')) {
+      tips.push('Điểm chạm sàn: nâng tọa độ Z lên trên mặt sàn hoặc kiểm tra lại Bù Home / Off 3D ở Tab 3.');
+    }
+    if (list.some(n => n.startsWith('Tự va chạm:'))) {
+      tips.push('Tự va chạm thân máy/tay gắp: mở rộng góc J2/J3/J5 ở điểm va chạm hoặc chỉnh Bù Home ở Tab 3.');
+    }
+    const objNames = list.filter(n => n !== 'Sàn máy (Z)' && !n.startsWith('Tự va chạm:'));
+    if (objNames.length > 0) {
+      tips.push(`Chạm vật thể (${objNames.join(', ')}): bấm "🛡 Đề xuất đường né", hoặc nâng điểm trung gian / dời vật thể ra khỏi quỹ đạo.`);
+    }
+    return tips;
+  }
+
+  _shiftObstacleDictToTcp(obs, tcpPose) {
+    const bmin = obs.min || [0, 0, 0];
+    const bmax = obs.max || [0, 0, 0];
+    const cx = 0.5 * (bmin[0] + bmax[0]);
+    const cy = 0.5 * (bmin[1] + bmax[1]);
+    const cz = 0.5 * (bmin[2] + bmax[2]);
+    const dx = (tcpPose.x || 0) - cx;
+    const dy = (tcpPose.y || 0) - cy;
+    const dz = (tcpPose.z || 0) - cz;
+    const clone = { ...obs };
+    clone.min = [bmin[0] + dx, bmin[1] + dy, bmin[2] + dz];
+    clone.max = [bmax[0] + dx, bmax[1] + dy, bmax[2] + dz];
+    if (Array.isArray(obs.center)) {
+      clone.center = [obs.center[0] + dx, obs.center[1] + dy, obs.center[2] + dz];
+    }
+    if (typeof obs.z_min === 'number') clone.z_min = obs.z_min + dz;
+    if (typeof obs.z_max === 'number') clone.z_max = obs.z_max + dz;
+    if (Array.isArray(obs.sub_boxes)) {
+      clone.sub_boxes = obs.sub_boxes.map(b => ({
+        min: [b.min[0] + dx, b.min[1] + dy, b.min[2] + dz],
+        max: [b.max[0] + dx, b.max[1] + dy, b.max[2] + dz]
+      }));
+    }
+    return clone;
+  }
+
+  _distPointToObsDict(pt, obs) {
+    const bmin = obs.min || [0, 0, 0];
+    const bmax = obs.max || [0, 0, 0];
+    const cx = Math.max(bmin[0], Math.min(pt.x, bmax[0]));
+    const cy = Math.max(bmin[1], Math.min(pt.y, bmax[1]));
+    const cz = Math.max(bmin[2], Math.min(pt.z, bmax[2]));
+    return Math.hypot(pt.x - cx, pt.y - cy, pt.z - cz);
+  }
+
+  _isCloseWp(wp) {
+    const t = String(wp?.type || '').toUpperCase();
+    if (t === 'GRIPPER') {
+      const st = String(wp.state || '').toUpperCase();
+      if (st === 'CLOSE') return true;
+      if (st === 'OPEN') return false;
+      if (wp.gripper_mm !== undefined && wp.gripper_mm !== null) return Number(wp.gripper_mm) <= 20;
+    }
+    if (t === 'IO' || t === 'TOOL' || t === 'TOOL_IO') return !!Number(wp.value || 0);
+    return false;
+  }
+
+  _isOpenWp(wp) {
+    const t = String(wp?.type || '').toUpperCase();
+    if (t === 'GRIPPER') {
+      const st = String(wp.state || '').toUpperCase();
+      if (st === 'OPEN') return true;
+      if (st === 'CLOSE') return false;
+      if (wp.gripper_mm !== undefined && wp.gripper_mm !== null) return Number(wp.gripper_mm) > 20;
+    }
+    if (t === 'IO' || t === 'TOOL' || t === 'TOOL_IO') return !Number(wp.value || 0);
+    return false;
+  }
+
+  _computeWorkpieceAvoidanceStates(baseWaypoints, workpieces) {
+    const segMap = new Map();
+    if (!Array.isArray(workpieces) || workpieces.length === 0) return segMap;
+    const savedJoints = [...this.robot.joints];
+    const getTcp = (q) => {
+      this.robot.setJointAngles(q);
+      return this.robot.getTCPWorldPose();
+    };
+    const motionItems = [];
+    baseWaypoints.forEach((wp, idx) => {
+      if (Array.isArray(wp.joints) && wp.joints.length >= 6) motionItems.push({ idx, wp });
+    });
+    const wpStates = workpieces.map(w => ({ obs: { ...w, is_workpiece: true }, held: false }));
+    const eventsBetween = (s, e) => {
+      let hasClose = false, hasOpen = false;
+      for (let j = s + 1; j < e; j++) {
+        if (this._isCloseWp(baseWaypoints[j])) hasClose = true;
+        else if (this._isOpenWp(baseWaypoints[j])) hasOpen = true;
+      }
+      return { hasClose, hasOpen };
+    };
+    const nearestResting = (pt) => {
+      let bestI = -1, bestD = 130;
+      wpStates.forEach((st, wi) => {
+        if (st.held) return;
+        const d = this._distPointToObsDict(pt, st.obs);
+        if (d <= bestD) { bestD = d; bestI = wi; }
+      });
+      return bestI;
+    };
+
+    for (let k = 0; k < motionItems.length - 1; k++) {
+      const { idx: idxA, wp: wpA } = motionItems[k];
+      const { idx: idxB, wp: wpB } = motionItems[k + 1];
+      const departNames = new Set();
+
+      // Events between idxA and idxB execute physically AT idxA BEFORE moving to idxB!
+      const { hasClose, hasOpen } = eventsBetween(idxA, idxB);
+      if (hasClose || hasOpen) {
+        const ptA = getTcp(wpA.joints);
+        if (hasClose) {
+          const pickI = nearestResting(ptA);
+          if (pickI >= 0) wpStates[pickI].held = true;
+        }
+        if (hasOpen) {
+          wpStates.forEach(st => {
+            if (st.held) {
+              st.held = false;
+              st.obs = this._shiftObstacleDictToTcp(st.obs, ptA);
+              departNames.add(st.obs.name);
+            }
+          });
+        }
+      }
+
+      const nextEnd = (k + 2 < motionItems.length) ? motionItems[k + 2].idx : baseWaypoints.length;
+      const { hasClose: bClose } = eventsBetween(idxB, nextEnd);
+      const approachNames = new Set();
+      if (bClose) {
+        const pickB = nearestResting(getTcp(wpB.joints));
+        if (pickB >= 0) approachNames.add(wpStates[pickB].obs.name);
+      }
+      const segObs = wpStates
+        .filter(st => !st.held)
+        .map(st => {
+          const allowTcp = approachNames.has(st.obs.name) || departNames.has(st.obs.name);
+          return allowTcp ? { ...st.obs, ignore_links: [7] } : st.obs;
+        });
+      segMap.set(idxA, segObs);
+    }
+    this.robot.setJointAngles(savedJoints);
+    return segMap;
   }
 
   showCollisionReport(level, htmlMsg) {
@@ -1591,12 +2212,14 @@ class TrajectoryManager {
 
   async runPreRunCollisionCheck({ silentIfSafe = false } = {}) {
     const obstacles = window.stlManager ? window.stlManager.getWorkcellObstaclesAABB() : [];
+    const workpieces = window.stlManager ? window.stlManager.getWorkcellWorkpiecesAABB() : [];
     const avoidCfg = this.getAvoidanceSettings();
     const tcpOff = this._getTcpOffsetArray();
 
     try {
       const payload = {
         obstacles,
+        workpieces,
         dh_table: this.robot.dhTable,
         tcp_offset: tcpOff,
         sim_home_offsets: this.robot.simHomeOffsets || [0, 0, 0, 0, 0, 0],
@@ -1622,21 +2245,32 @@ class TrajectoryManager {
       if (data.colliding) {
         const badLinks = new Set();
         const details = [];
+        const obsNames = new Set();
         if (Array.isArray(data.segments)) {
           data.segments.forEach(seg => {
             (seg.colliding_links || []).forEach(l => badLinks.add(l));
+            (seg.colliding_obstacles || []).forEach(o => obsNames.add(String(o)));
             document.getElementById(`wp-item-${seg.from_index}`)?.classList.add('colliding');
             document.getElementById(`wp-item-${seg.to_index}`)?.classList.add('colliding');
             details.push(`#${seg.from_index + 1}→#${seg.to_index + 1} chạm ${(seg.colliding_obstacles || []).join(', ')} (${seg.min_clearance_mm} mm)`);
           });
         } else {
           (data.colliding_links || []).forEach(l => badLinks.add(l));
+          (data.colliding_obstacles || []).forEach(o => obsNames.add(String(o)));
           details.push(`Chạm ${(data.colliding_obstacles || []).join(', ')} (${data.min_clearance_mm} mm)`);
         }
+        const canSuggestAvoid = Array.from(obsNames).some(n => n !== 'Sàn máy (Z)' && !n.startsWith('Tự va chạm:'));
+        const fixTips = this._buildCollisionFixTips(data);
+        const tipsHtml = fixTips.length
+          ? `<div style="margin-top:4px;font-size:11px;opacity:0.9;">💡 ${fixTips.join('<br>💡 ')}</div>`
+          : '';
+        const btnHtml = canSuggestAvoid
+          ? `<button type="button" class="btn btn-warning" style="margin-top:6px;width:100%;justify-content:center;font-size:11px;padding:5px 8px;" onclick="window.trajectoryManager.openAvoidanceOptionsPanel({silentIfClear:false})">🔀 Xem &amp; Chọn phương án né trên 3D</button>`
+          : '';
         this.robot.setCollisionHighlight?.(Array.from(badLinks));
-        this.showCollisionReport('danger', `⛔ <b>Phát hiện va chạm!</b><br>${details.slice(0, 3).join('<br>')}`);
+        this.showCollisionReport('danger', `⛔ <b>Phát hiện va chạm!</b><br>${details.slice(0, 3).join('<br>')}${tipsHtml}${btnHtml}`);
         if (!silentIfSafe) {
-          window.app?.toast?.('Phát hiện va chạm — các khâu bị tô đỏ trên 3D', 'error');
+          window.app?.toast?.('Phát hiện va chạm — đã tô đỏ khâu va chạm & gợi ý hướng xử lý', 'error');
         }
         return { ok: false, data, details };
       }

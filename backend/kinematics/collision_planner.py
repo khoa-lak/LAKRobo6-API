@@ -57,6 +57,9 @@ def _prepare_obstacles(obstacles: list[dict]) -> list[dict]:
 
         obs_type = str(obs.get("type") or "stl").lower()
         name = str(obs.get("name") or f"Vật cản {idx + 1}")
+        raw_ignore = obs.get("ignore_links") or ()
+        ignore_links = frozenset(int(x) for x in raw_ignore)
+        is_workpiece = bool(obs.get("is_workpiece", False))
 
         if obs_type == "obb" and obs.get("center") and obs.get("half_extents") and obs.get("axes"):
             center = np.array([float(v) for v in obs["center"][:3]], dtype=np.float64)
@@ -68,6 +71,8 @@ def _prepare_obstacles(obstacles: list[dict]) -> list[dict]:
                 "_prepared": True,
                 "name": name,
                 "type": "obb",
+                "is_workpiece": is_workpiece,
+                "ignore_links": ignore_links,
                 "center": center,
                 "half_ext": half_ext,
                 "axes": axes,  # rows are local X, Y, Z unit axes in Robotics world coords
@@ -87,6 +92,8 @@ def _prepare_obstacles(obstacles: list[dict]) -> list[dict]:
                 "_prepared": True,
                 "name": name,
                 "type": "cylinder",
+                "is_workpiece": is_workpiece,
+                "ignore_links": ignore_links,
                 "cx": cx,
                 "cy": cy,
                 "radius": radius,
@@ -111,6 +118,8 @@ def _prepare_obstacles(obstacles: list[dict]) -> list[dict]:
             "_prepared": True,
             "name": name,
             "type": obs_type,
+            "is_workpiece": is_workpiece,
+            "ignore_links": ignore_links,
             "min": b_min,
             "max": b_max,
             "_bmin_arr": bmin_arr,
@@ -355,70 +364,82 @@ def check_configuration_collision(
     if obstacles:
         prepared = _prepare_obstacles(obstacles)
         for obs in prepared:
+            ignore_links = obs.get("ignore_links")
+            if ignore_links:
+                keep_mask = np.array([int(l) not in ignore_links for l in link_arr], dtype=bool)
+                if not np.any(keep_mask):
+                    continue
+                o_pts = pts_arr[keep_mask]
+                o_rads = rad_arr[keep_mask]
+                o_links = link_arr[keep_mask]
+            else:
+                o_pts, o_rads, o_links = pts_arr, rad_arr, link_arr
+
             if obs["type"] == "obb":
-                dists = _points_to_obb_dist(pts_arr, obs)
-                clearances = dists - rad_arr - safety_margin_mm
+                dists = _points_to_obb_dist(o_pts, obs)
+                clearances = dists - o_rads - safety_margin_mm
                 idx_min = int(np.argmin(clearances))
                 obs_clr = float(clearances[idx_min])
                 if obs_clr < min_clearance:
                     min_clearance = obs_clr
                 if obs_clr < 0.0:
                     for bi in np.where(clearances < 0.0)[0]:
-                        colliding_links.add(int(link_arr[bi]))
+                        colliding_links.add(int(o_links[bi]))
                     colliding_obstacles.add(obs["name"])
                     if collect_details:
-                        link_idx = int(link_arr[idx_min])
+                        link_idx = int(o_links[idx_min])
                         hits.append({
                             "link": link_idx,
                             "link_name": LINK_NAMES[link_idx] if link_idx < len(LINK_NAMES) else f"Link {link_idx}",
                             "obstacle": obs["name"],
-                            "point": [round(float(v), 1) for v in pts_arr[idx_min]],
+                            "point": [round(float(v), 1) for v in o_pts[idx_min]],
                             "clearance_mm": round(obs_clr, 1),
                         })
             elif obs["type"] == "cylinder":
-                dists = _points_to_cylinder_dist(pts_arr, obs)
-                clearances = dists - rad_arr - safety_margin_mm
+                dists = _points_to_cylinder_dist(o_pts, obs)
+                clearances = dists - o_rads - safety_margin_mm
                 idx_min = int(np.argmin(clearances))
                 obs_clr = float(clearances[idx_min])
                 if obs_clr < min_clearance:
                     min_clearance = obs_clr
                 if obs_clr < 0.0:
-                    link_idx = int(link_arr[idx_min])
-                    colliding_links.add(link_idx)
+                    for bi in np.where(clearances < 0.0)[0]:
+                        colliding_links.add(int(o_links[bi]))
                     colliding_obstacles.add(obs["name"])
                     if collect_details:
+                        link_idx = int(o_links[idx_min])
                         hits.append({
                             "link": link_idx,
                             "link_name": LINK_NAMES[link_idx] if link_idx < len(LINK_NAMES) else f"Link {link_idx}",
                             "obstacle": obs["name"],
-                            "point": [round(float(v), 1) for v in pts_arr[idx_min]],
+                            "point": [round(float(v), 1) for v in o_pts[idx_min]],
                             "clearance_mm": round(obs_clr, 1),
                         })
             else:
                 bmin = obs["min"]
                 bmax = obs["max"]
-                pad = float(np.max(rad_arr)) + safety_margin_mm + (5.0 if collect_details else 0.0)
+                pad = float(np.max(o_rads)) + safety_margin_mm + (5.0 if collect_details else 0.0)
                 mask = (
-                    (pts_arr[:, 0] >= bmin[0] - pad) & (pts_arr[:, 0] <= bmax[0] + pad) &
-                    (pts_arr[:, 1] >= bmin[1] - pad) & (pts_arr[:, 1] <= bmax[1] + pad) &
-                    (pts_arr[:, 2] >= bmin[2] - pad) & (pts_arr[:, 2] <= bmax[2] + pad)
+                    (o_pts[:, 0] >= bmin[0] - pad) & (o_pts[:, 0] <= bmax[0] + pad) &
+                    (o_pts[:, 1] >= bmin[1] - pad) & (o_pts[:, 1] <= bmax[1] + pad) &
+                    (o_pts[:, 2] >= bmin[2] - pad) & (o_pts[:, 2] <= bmax[2] + pad)
                 )
                 if not np.any(mask):
                     # Broadphase distance lower bound for clearance readout
                     if collect_details:
                         outer_d = _points_to_boxes_signed_dist(
-                            pts_arr,
+                            o_pts,
                             np.array([bmin], dtype=np.float64),
                             np.array([bmax], dtype=np.float64),
-                        )[:, 0] - rad_arr - safety_margin_mm
+                        )[:, 0] - o_rads - safety_margin_mm
                         d_min = float(np.min(outer_d))
                         if d_min < min_clearance:
                             min_clearance = d_min
                     continue
 
-                cand_pts = pts_arr[mask]
-                cand_rads = rad_arr[mask]
-                cand_links = link_arr[mask]
+                cand_pts = o_pts[mask]
+                cand_rads = o_rads[mask]
+                cand_links = o_links[mask]
                 dist_mat = _points_to_boxes_signed_dist(cand_pts, obs["_bmin_arr"], obs["_bmax_arr"])
                 point_min_dists = np.min(dist_mat, axis=1)
                 clearances = point_min_dists - cand_rads - safety_margin_mm
@@ -429,8 +450,6 @@ def check_configuration_collision(
                     min_clearance = obs_clr
                 if obs_clr < 0.0:
                     bad_indices = np.where(clearances < 0.0)[0]
-                    for bi in bad_indices[:1]:
-                        pass
                     for l_idx in set(int(cand_links[bi]) for bi in bad_indices):
                         colliding_links.add(l_idx)
                     colliding_obstacles.add(obs["name"])
@@ -513,6 +532,177 @@ def is_segment_collision_free(
     return True
 
 
+def _shift_prepared_obs_xy_z(obs: dict, new_center: np.ndarray) -> dict:
+    """Returns a shallow-copied prepared obstacle centered at new_center (for placed workpiece)."""
+    bmin = np.array(obs["min"], dtype=np.float64)
+    bmax = np.array(obs["max"], dtype=np.float64)
+    cur_center = 0.5 * (bmin + bmax)
+    delta = new_center - cur_center
+    shifted = dict(obs)
+    shifted["min"] = (bmin + delta).tolist()
+    shifted["max"] = (bmax + delta).tolist()
+    if obs["type"] == "obb":
+        shifted["center"] = obs["center"] + delta
+    elif obs["type"] == "cylinder":
+        shifted["cx"] = float(obs["cx"] + delta[0])
+        shifted["cy"] = float(obs["cy"] + delta[1])
+        shifted["z_min"] = float(obs["z_min"] + delta[2])
+        shifted["z_max"] = float(obs["z_max"] + delta[2])
+    else:
+        shifted["_bmin_arr"] = obs["_bmin_arr"] + delta
+        shifted["_bmax_arr"] = obs["_bmax_arr"] + delta
+    return shifted
+
+
+def _with_ignore_links(obs: dict, ignore_links: frozenset[int]) -> dict:
+    if not ignore_links:
+        return obs
+    cloned = dict(obs)
+    cloned["ignore_links"] = frozenset(obs.get("ignore_links") or ()) | ignore_links
+    return cloned
+
+
+def _obs_distance_to_point(obs: dict, pt: np.ndarray) -> float:
+    bmin = np.array(obs["min"], dtype=np.float64)
+    bmax = np.array(obs["max"], dtype=np.float64)
+    clamped = np.clip(pt, bmin, bmax)
+    return float(np.linalg.norm(pt - clamped))
+
+
+def _is_close_event(wp: dict) -> bool:
+    t = str(wp.get("type", "")).upper()
+    if t == "GRIPPER":
+        st = str(wp.get("state", "")).upper()
+        if st == "CLOSE":
+            return True
+        if st == "OPEN":
+            return False
+        if wp.get("gripper_mm") is not None:
+            return float(wp["gripper_mm"]) <= 20.0
+    if t in ("IO", "TOOL", "TOOL_IO"):
+        val = wp.get("value", 0)
+        return bool(int(val)) if str(val).lstrip("-").isdigit() else bool(val)
+    return False
+
+
+def _is_open_event(wp: dict) -> bool:
+    t = str(wp.get("type", "")).upper()
+    if t == "GRIPPER":
+        st = str(wp.get("state", "")).upper()
+        if st == "OPEN":
+            return True
+        if st == "CLOSE":
+            return False
+        if wp.get("gripper_mm") is not None:
+            return float(wp["gripper_mm"]) > 20.0
+    if t in ("IO", "TOOL", "TOOL_IO"):
+        val = wp.get("value", 0)
+        return not (bool(int(val)) if str(val).lstrip("-").isdigit() else bool(val))
+    return False
+
+
+def compute_workpiece_segment_states(
+    waypoints: list[dict],
+    workpieces: list[dict] | None,
+    dh_table: list[dict],
+    tcp_offset: list[float] | None = None,
+    sim_home_offsets: list[float] | None = None,
+    grip_radius_mm: float = 130.0,
+) -> dict:
+    """
+    Tracks each workpiece's resting position and pick/place ownership across motion segments.
+    Returns:
+      {
+        "motion_items": [(wp_idx, wp_dict), ...],
+        "segment_states": [
+          {
+            "from_index": idx_a, "to_index": idx_b,
+            "resting_obs": [prepared_obs...],
+            "approach_obs_names": set[str],  # TCP (link 7) allowed at end of segment (t >= 0.6)
+            "depart_obs_names": set[str],    # TCP (link 7) allowed at start of segment (t <= 0.4)
+          }, ...
+        ]
+      }
+    """
+    motion_items = [(i, wp) for i, wp in enumerate(waypoints) if isinstance(wp.get("joints"), list) and len(wp["joints"]) >= 6]
+    if not workpieces:
+        return {"motion_items": motion_items, "segment_states": []}
+
+    from .forward import forward_kinematics
+
+    wp_states = [
+        {"obs": _prepare_obstacles([dict(w, is_workpiece=True)])[0], "held": False}
+        for w in workpieces
+    ]
+
+    def _tcp_pos(q):
+        fk = forward_kinematics(q[:6], tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
+        p = fk["position"]
+        return np.array([float(p["x"]), float(p["y"]), float(p["z"])], dtype=np.float64)
+
+    def _events_between(start_idx: int, end_idx: int):
+        closes, opens = False, False
+        for j in range(start_idx + 1, end_idx):
+            if _is_close_event(waypoints[j]):
+                closes = True
+            elif _is_open_event(waypoints[j]):
+                opens = True
+        return closes, opens
+
+    def _nearest_resting(pt: np.ndarray):
+        best_i, best_d = -1, grip_radius_mm
+        for wi, st in enumerate(wp_states):
+            if st["held"]:
+                continue
+            d = _obs_distance_to_point(st["obs"], pt)
+            if d <= best_d:
+                best_d = d
+                best_i = wi
+        return best_i
+
+    seg_states = []
+    for k in range(len(motion_items) - 1):
+        idx_a, wp_a = motion_items[k]
+        idx_b, wp_b = motion_items[k + 1]
+        depart_names: set[str] = set()
+
+        # Apply pick/place events BETWEEN idx_a and idx_b — they execute physically AT idx_a BEFORE moving to idx_b!
+        has_close, has_open = _events_between(idx_a, idx_b)
+        if has_close or has_open:
+            pt_a = _tcp_pos(wp_a["joints"])
+            if has_close:
+                pick_i = _nearest_resting(pt_a)
+                if pick_i >= 0:
+                    wp_states[pick_i]["held"] = True
+            if has_open:
+                for st in wp_states:
+                    if st["held"]:
+                        st["held"] = False
+                        st["obs"] = _shift_prepared_obs_xy_z(st["obs"], pt_a)
+                        depart_names.add(st["obs"]["name"])
+
+        # Check if idx_b is followed immediately by a CLOSE (pick approach)
+        next_end = motion_items[k + 2][0] if (k + 2) < len(motion_items) else len(waypoints)
+        b_has_close, _ = _events_between(idx_b, next_end)
+        approach_names: set[str] = set()
+        if b_has_close:
+            pt_b = _tcp_pos(wp_b["joints"])
+            pick_b = _nearest_resting(pt_b)
+            if pick_b >= 0:
+                approach_names.add(wp_states[pick_b]["obs"]["name"])
+
+        resting_obs = [st["obs"] for st in wp_states if not st["held"]]
+        seg_states.append({
+            "from_index": idx_a,
+            "to_index": idx_b,
+            "resting_obs": resting_obs,
+            "approach_obs_names": approach_names,
+            "depart_obs_names": depart_names,
+        })
+
+    return {"motion_items": motion_items, "segment_states": seg_states}
+
+
 def check_trajectory_collision(
     waypoints: list[dict],
     dh_table: list[dict],
@@ -523,10 +713,15 @@ def check_trajectory_collision(
     floor_z_mm: float = 5.0,
     sim_home_offsets: list[float] | None = None,
     step_deg: float = 5.0,
+    workpieces: list[dict] | None = None,
 ) -> dict:
-    """Scans all motion segments in a waypoint list and returns exact colliding segments & min clearance."""
+    """Scans all motion segments in a waypoint list (including pick/place state-aware workpieces)."""
     prepared = _prepare_obstacles(obstacles)
-    motion_items = [(i, wp) for i, wp in enumerate(waypoints) if isinstance(wp.get("joints"), list) and len(wp["joints"]) >= 6]
+    wp_info = compute_workpiece_segment_states(
+        waypoints, workpieces, dh_table, tcp_offset, sim_home_offsets
+    )
+    motion_items = wp_info["motion_items"]
+    seg_wp_states = wp_info["segment_states"]
     if len(motion_items) == 0:
         return {"colliding": False, "min_clearance_mm": 999.0, "segments": [], "message": "Chưa có điểm chuyển động nào."}
 
@@ -535,8 +730,11 @@ def check_trajectory_collision(
 
     if len(motion_items) == 1:
         idx0, wp0 = motion_items[0]
+        single_obs = list(prepared)
+        if workpieces:
+            single_obs.extend(_prepare_obstacles([dict(w, is_workpiece=True) for w in workpieces]))
         res = check_configuration_collision(
-            wp0["joints"], dh_table, prepared, tcp_offset,
+            wp0["joints"], dh_table, single_obs, tcp_offset,
             safety_margin_mm, link_radii, floor_z_mm, sim_home_offsets
         )
         return {
@@ -558,12 +756,16 @@ def check_trajectory_collision(
     for k in range(len(motion_items) - 1):
         idx_a, wp_a = motion_items[k]
         idx_b, wp_b = motion_items[k + 1]
+        wp_state = seg_wp_states[k] if k < len(seg_wp_states) else None
         qa = np.array(wp_a["joints"][:6], dtype=np.float64)
         qb = np.array(wp_b["joints"][:6], dtype=np.float64)
         cmd_b = str(wp_b.get("type", "MoveJ")).upper()
+        is_in_place = float(np.max(np.abs(qb - qa))) < 2.0
 
         # Generate true joint samples matching MoveJ, MoveL, or MoveC!
-        if cmd_b in ("MOVEL", "MOVEC"):
+        if is_in_place:
+            sample_qs = [qa.tolist()]
+        elif cmd_b in ("MOVEL", "MOVEC"):
             fk_a = forward_kinematics(qa.tolist(), tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
             fk_b = forward_kinematics(qb.tolist(), tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)
             pa = wp_a.get("cartesian") or fk_a["position"]
@@ -608,8 +810,30 @@ def check_trajectory_collision(
 
         for s, q in enumerate(sample_qs):
             t = s / max(1, n_samples - 1)
+            if wp_state and wp_state["resting_obs"]:
+                sample_obs = list(prepared)
+                tcp_z = None
+                for ro in wp_state["resting_obs"]:
+                    is_approach = t >= 0.80 and ro["name"] in wp_state["approach_obs_names"]
+                    is_depart = t <= 0.22 and ro["name"] in wp_state["depart_obs_names"]
+                    is_target_wp = (ro["name"] in wp_state["approach_obs_names"]) or (ro["name"] in wp_state["depart_obs_names"])
+                    if is_in_place and is_target_wp:
+                        # Tool is already sitting right on this workpiece just to grip/release it in place!
+                        allow_tcp = True
+                    elif is_approach or is_depart:
+                        if tcp_z is None:
+                            tcp_z = float(forward_kinematics(q, tcp_offset, dh_table=dh_table, sim_home_offsets=sim_home_offsets)["position"]["z"])
+                        # Allow TCP when approaching from above or lifting away from release/pick point (never horizontal side-grazing)
+                        obs_mid_z = 0.5 * (float(ro["min"][2]) + float(ro["max"][2]))
+                        allow_tcp = tcp_z >= (obs_mid_z - 10.0)
+                    else:
+                        allow_tcp = False
+                    sample_obs.append(_with_ignore_links(ro, frozenset([7])) if allow_tcp else ro)
+            else:
+                sample_obs = prepared
+
             res = check_configuration_collision(
-                q, dh_table, prepared, tcp_offset,
+                q, dh_table, sample_obs, tcp_offset,
                 safety_margin_mm, link_radii, floor_z_mm, sim_home_offsets,
                 collect_details=True,
             )
@@ -824,6 +1048,446 @@ def _run_rrt_connect(
     )
 
 
+def _plan_overhead_arch_path(
+    start_q: list[float],
+    goal_q: list[float],
+    dh_table: list[dict],
+    prepared_obstacles: list[dict],
+    tcp_offset: list[float] | None,
+    margin_mm: float,
+    link_radii: list[float] | None,
+    floor_z_mm: float,
+    sim_home_offsets: list[float] | None,
+) -> tuple[list[list[float]], str, float] | None:
+    """
+    Tries clean industrial pick-and-place overhead / top-down detour trajectories
+    BEFORE falling back to random RRT-Connect:
+      A. Top-down approach: start -> above_goal -> goal
+      B. Lift-up first:     start -> above_start -> goal
+      C. Full U-arch:       start -> above_start -> above_goal -> goal
+      D. Midpoint arch:     start -> above_mid -> goal
+    """
+    if not prepared_obstacles:
+        return None
+    from .forward import forward_kinematics_raw
+    from .inverse import solve_numerical_ik
+
+    pos_s, rot_s, _ = forward_kinematics_raw(start_q, tcp_offset, dh_table, sim_home_offsets)
+    pos_g, rot_g, _ = forward_kinematics_raw(goal_q, tcp_offset, dh_table, sim_home_offsets)
+
+    tool_r = float(link_radii[7]) if (link_radii and len(link_radii) > 7) else DEFAULT_LINK_RADII[7]
+    obs_max_z = max(float(o["max"][2]) for o in prepared_obstacles)
+    min_clear_z = obs_max_z + margin_mm + tool_r + 10.0
+    z_candidates = [
+        max(min_clear_z + 25.0, float(pos_s[2]) + 45.0, float(pos_g[2]) + 45.0),
+        max(min_clear_z + 5.0, float(pos_s[2]) + 25.0, float(pos_g[2]) + 25.0),
+        max(min_clear_z + 55.0, float(pos_s[2]) + 75.0, float(pos_g[2]) + 75.0),
+        max(min_clear_z + 95.0, float(pos_s[2]) + 110.0, float(pos_g[2]) + 110.0),
+        max(min_clear_z + 140.0, float(pos_s[2]) + 150.0, float(pos_g[2]) + 150.0),
+    ]
+    # Deduplicate while preserving order, keep above both endpoints
+    seen_z: list[float] = []
+    min_req_z = max(float(pos_s[2]), float(pos_g[2])) + 10.0
+    for z in z_candidates:
+        zf = round(float(z), 1)
+        if zf < min_req_z:
+            continue
+        if any(abs(zf - sz) < 10.0 for sz in seen_z):
+            continue
+        seen_z.append(zf)
+
+    def _try_ik(target_pos: np.ndarray, target_rot: np.ndarray, seed_q: list[float]):
+        for t_rot in (0.05, 0.25):
+            ok, q_sol = solve_numerical_ik(
+                target_pos, target_rot, seed_q,
+                tcp_offset=tcp_offset, max_iters=60, tol_pos=1.5, tol_rot=t_rot,
+                dh_table=dh_table, sim_home_offsets=sim_home_offsets, respect_limits=True,
+            )
+            if ok and is_config_collision_free(
+                q_sol, dh_table, prepared_obstacles, tcp_offset,
+                safety_margin_mm=margin_mm, link_radii=link_radii,
+                floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+            ):
+                return q_sol
+        return None
+
+    def _seg_ok(qa: list[float], qb: list[float]) -> bool:
+        return is_segment_collision_free(
+            qa, qb, dh_table, prepared_obstacles, tcp_offset,
+            safety_margin_mm=margin_mm, link_radii=link_radii,
+            floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+        )
+
+    mid_xy = 0.5 * (pos_s + pos_g)
+    obs_label = ", ".join(sorted({str(o["name"]) for o in prepared_obstacles}))
+
+    for z_safe in seen_z:
+        p_above_g = np.array([pos_g[0], pos_g[1], z_safe], dtype=np.float64)
+        p_above_s = np.array([pos_s[0], pos_s[1], z_safe], dtype=np.float64)
+        p_above_m = np.array([mid_xy[0], mid_xy[1], z_safe], dtype=np.float64)
+
+        q_above_g = _try_ik(p_above_g, rot_g, goal_q)
+        q_above_s = _try_ik(p_above_s, rot_s, start_q)
+
+        # Shape A: Go straight above goal and drop top-down!
+        if q_above_g is not None and _seg_ok(start_q, q_above_g) and _seg_ok(q_above_g, goal_q):
+            return (
+                [start_q, q_above_g, goal_q],
+                f"Đã đề xuất quỹ đạo đi từ trên xuống điểm đích (Z≈{z_safe:.0f} mm) né {obs_label}.",
+                z_safe,
+            )
+
+        # Shape B: Lift straight up above start then move to goal!
+        if q_above_s is not None and _seg_ok(start_q, q_above_s) and _seg_ok(q_above_s, goal_q):
+            return (
+                [start_q, q_above_s, goal_q],
+                f"Đã đề xuất quỹ đạo nhấc lên cao trước (Z≈{z_safe:.0f} mm) rồi đi qua né {obs_label}.",
+                z_safe,
+            )
+
+        # Shape C: Full industrial U-arch (lift up -> travel overhead -> descend top-down!)
+        if q_above_s is not None and q_above_g is not None:
+            if _seg_ok(start_q, q_above_s) and _seg_ok(q_above_s, q_above_g) and _seg_ok(q_above_g, goal_q):
+                return (
+                    [start_q, q_above_s, q_above_g, goal_q],
+                    f"Đã đề xuất quỹ đạo vòng qua trên cao (nhấc lên → bay qua → hạ từ trên xuống, Z≈{z_safe:.0f} mm) né {obs_label}.",
+                    z_safe,
+                )
+
+        # Shape D: Single high midpoint arch over the object
+        q_above_m = _try_ik(p_above_m, rot_s, start_q) or _try_ik(p_above_m, rot_g, goal_q)
+        if q_above_m is not None and _seg_ok(start_q, q_above_m) and _seg_ok(q_above_m, goal_q):
+            return (
+                [start_q, q_above_m, goal_q],
+                f"Đã đề xuất quỹ đạo vòng cao qua phía trên vật thể (Z≈{z_safe:.0f} mm) né {obs_label}.",
+                z_safe,
+            )
+
+    return None
+
+
+def _sample_path_preview_points(
+    joint_path: list[list[float]],
+    dh_table: list[dict],
+    tcp_offset: list[float] | None,
+    sim_home_offsets: list[float] | None,
+    steps_per_seg: int = 12,
+) -> tuple[list[list[float]], float, list[list[float]]]:
+    """Returns (dense_xyz_preview_points, max_z_mm, via_xyz_points) in Robotics Z-up (mm)."""
+    from .forward import forward_kinematics_raw
+    preview: list[list[float]] = []
+    via_pts: list[list[float]] = []
+    max_z = -1e9
+    for idx in range(len(joint_path) - 1):
+        qa = np.array(joint_path[idx], dtype=np.float64)
+        qb = np.array(joint_path[idx + 1], dtype=np.float64)
+        for s in range(steps_per_seg + (1 if idx == len(joint_path) - 2 else 0)):
+            u = s / float(steps_per_seg)
+            q = (qa + u * (qb - qa)).tolist()
+            p, _, _ = forward_kinematics_raw(q, tcp_offset, dh_table, sim_home_offsets)
+            xyz = [round(float(p[0]), 1), round(float(p[1]), 1), round(float(p[2]), 1)]
+            preview.append(xyz)
+            if xyz[2] > max_z:
+                max_z = xyz[2]
+    for k in range(1, len(joint_path) - 1):
+        p, _, _ = forward_kinematics_raw(joint_path[k], tcp_offset, dh_table, sim_home_offsets)
+        via_pts.append([round(float(p[0]), 1), round(float(p[1]), 1), round(float(p[2]), 1)])
+    return preview, round(float(max_z if max_z > -1e8 else 0.0), 1), via_pts
+
+
+def _estimate_path_min_clearance(
+    joint_path: list[list[float]],
+    dh_table: list[dict],
+    prepared_obstacles: list[dict],
+    tcp_offset: list[float] | None,
+    margin_mm: float,
+    link_radii: list[float] | None,
+    floor_z_mm: float,
+    sim_home_offsets: list[float] | None,
+) -> float:
+    min_clr = float("inf")
+    for idx in range(len(joint_path) - 1):
+        qa = np.array(joint_path[idx], dtype=np.float64)
+        qb = np.array(joint_path[idx + 1], dtype=np.float64)
+        for s in range(7):
+            q = (qa + (s / 6.0) * (qb - qa)).tolist()
+            res = check_configuration_collision(
+                q, dh_table, prepared_obstacles, tcp_offset,
+                safety_margin_mm=margin_mm, link_radii=link_radii,
+                floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+                collect_details=False,
+            )
+            if res["min_clearance_mm"] < min_clr:
+                min_clr = res["min_clearance_mm"]
+    return round(float(min_clr if math.isfinite(min_clr) else 0.0), 1)
+
+
+def plan_avoidance_alternatives(
+    start_q: list[float],
+    goal_q: list[float],
+    dh_table: list[dict],
+    obstacles: list[dict],
+    tcp_offset: list[float] | None = None,
+    safety_margin_mm: float = 15.0,
+    max_iters: int = 1200,
+    link_radii: list[float] | None = None,
+    time_budget_sec: float = 2.0,
+    floor_z_mm: float = 5.0,
+    sim_home_offsets: list[float] | None = None,
+    force_alternatives: bool = False,
+) -> dict:
+    """
+    Generates MULTIPLE ranked, verified collision-free detour strategies so the user can
+    hover each option to preview its 3D trajectory and click to choose the preferred one.
+    """
+    if not obstacles:
+        return {"success": True, "direct_clear": True, "alternatives": [], "message": "Không có vật cản."}
+
+    # In-place / zero-motion (tool already sitting at the object just to grip/release!)
+    if max(abs(float(goal_q[i]) - float(start_q[i])) for i in range(6)) < 2.0:
+        return {
+            "success": True,
+            "direct_clear": True,
+            "in_place": True,
+            "alternatives": [],
+            "message": "Tool đã nằm ngay tại vị trí thao tác — không cần sinh đường né.",
+        }
+
+    prepared = _prepare_obstacles(obstacles)
+    endpoint_margin = min(safety_margin_mm, 3.0)
+    start_chk = check_configuration_collision(
+        start_q, dh_table, prepared, tcp_offset,
+        safety_margin_mm=safety_margin_mm, link_radii=link_radii,
+        floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+    )
+    goal_chk = check_configuration_collision(
+        goal_q, dh_table, prepared, tcp_offset,
+        safety_margin_mm=safety_margin_mm, link_radii=link_radii,
+        floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+    )
+    if start_chk["colliding"]:
+        st_tight = check_configuration_collision(
+            start_q, dh_table, prepared, tcp_offset,
+            safety_margin_mm=endpoint_margin, link_radii=link_radii,
+            floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+        )
+        if st_tight["colliding"]:
+            obs_str = ", ".join(st_tight["colliding_obstacles"])
+            lnk_str = ", ".join(LINK_NAMES[i] for i in st_tight["colliding_links"] if i < len(LINK_NAMES))
+            return {
+                "success": False, "direct_clear": False, "alternatives": [],
+                "message": f"Điểm xuất phát đang va chạm ({lnk_str} chạm {obs_str})!",
+            }
+    if goal_chk["colliding"]:
+        gt_tight = check_configuration_collision(
+            goal_q, dh_table, prepared, tcp_offset,
+            safety_margin_mm=endpoint_margin, link_radii=link_radii,
+            floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+        )
+        if gt_tight["colliding"]:
+            obs_str = ", ".join(gt_tight["colliding_obstacles"])
+            lnk_str = ", ".join(LINK_NAMES[i] for i in gt_tight["colliding_links"] if i < len(LINK_NAMES))
+            return {
+                "success": False, "direct_clear": False, "alternatives": [],
+                "message": f"Điểm đích đang va chạm ({lnk_str} chạm {obs_str})!",
+            }
+
+    active_margin = safety_margin_mm if (not start_chk["colliding"] and not goal_chk["colliding"]) else endpoint_margin
+
+    if not force_alternatives and is_segment_collision_free(
+        start_q, goal_q, dh_table, prepared, tcp_offset,
+        safety_margin_mm=active_margin, link_radii=link_radii,
+        floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+    ):
+        return {
+            "success": True, "direct_clear": True, "alternatives": [],
+            "message": "Đường đi thẳng hiện tại không chạm vật cản.",
+        }
+
+    from .forward import forward_kinematics_raw
+    from .inverse import solve_numerical_ik
+
+    pos_s, rot_s, _ = forward_kinematics_raw(start_q, tcp_offset, dh_table, sim_home_offsets)
+    pos_g, rot_g, _ = forward_kinematics_raw(goal_q, tcp_offset, dh_table, sim_home_offsets)
+    tool_r = float(link_radii[7]) if (link_radii and len(link_radii) > 7) else DEFAULT_LINK_RADII[7]
+    obs_max_z = max(float(o["max"][2]) for o in prepared)
+    min_clear_z = obs_max_z + active_margin + tool_r + 10.0
+
+    def _try_ik(target_pos: np.ndarray, target_rot: np.ndarray, seed_q: list[float]):
+        for t_rot in (0.05, 0.25):
+            ok, q_sol = solve_numerical_ik(
+                target_pos, target_rot, seed_q,
+                tcp_offset=tcp_offset, max_iters=60, tol_pos=1.5, tol_rot=t_rot,
+                dh_table=dh_table, sim_home_offsets=sim_home_offsets, respect_limits=True,
+            )
+            if ok and is_config_collision_free(
+                q_sol, dh_table, prepared, tcp_offset,
+                safety_margin_mm=active_margin, link_radii=link_radii,
+                floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+            ):
+                return q_sol
+        return None
+
+    def _seg_ok(qa_q: list[float], qb_q: list[float]) -> bool:
+        return is_segment_collision_free(
+            qa_q, qb_q, dh_table, prepared, tcp_offset,
+            safety_margin_mm=active_margin, link_radii=link_radii,
+            floor_z_mm=floor_z_mm, sim_home_offsets=sim_home_offsets,
+        )
+
+    alternatives: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add_candidate(cid: str, title: str, badge: str, strategy: str, desc: str, jpath: list[list[float]]):
+        if cid in seen_ids or len(jpath) < 3:
+            return
+        # Deduplicate near-identical intermediate paths
+        rounded = [[round(float(v), 2) for v in pt] for pt in jpath]
+        travel = round(_path_joint_length([np.array(p, dtype=np.float64) for p in rounded]), 1)
+        preview, max_z, via_xyz = _sample_path_preview_points(rounded, dh_table, tcp_offset, sim_home_offsets)
+        clr = _estimate_path_min_clearance(
+            rounded, dh_table, prepared, tcp_offset, active_margin, link_radii, floor_z_mm, sim_home_offsets
+        )
+        seen_ids.add(cid)
+        alternatives.append({
+            "id": cid,
+            "title": title,
+            "badge": badge,
+            "strategy": strategy,
+            "description": desc,
+            "extra_points": len(rounded) - 2,
+            "joint_travel_deg": travel,
+            "max_z_mm": max_z,
+            "min_clearance_mm": clr,
+            "path": rounded,
+            "preview_points": preview,
+            "via_points": via_xyz,
+        })
+
+    # --- Overhead / Top-Down candidates across safe Z levels ---
+    z_levels = []
+    min_req_z = max(float(pos_s[2]), float(pos_g[2])) + 10.0
+    for z in (
+        max(min_clear_z + 25.0, float(pos_s[2]) + 45.0, float(pos_g[2]) + 45.0),
+        max(min_clear_z + 5.0, float(pos_s[2]) + 25.0, float(pos_g[2]) + 25.0),
+        max(min_clear_z + 55.0, float(pos_s[2]) + 75.0, float(pos_g[2]) + 75.0),
+        max(min_clear_z + 95.0, float(pos_s[2]) + 110.0, float(pos_g[2]) + 110.0),
+    ):
+        zf = round(float(z), 1)
+        if zf >= min_req_z and all(abs(zf - sz) >= 12.0 for sz in z_levels):
+            z_levels.append(zf)
+
+    mid_xy = 0.5 * (pos_s + pos_g)
+    for z_safe in z_levels:
+        p_ab_g = np.array([pos_g[0], pos_g[1], z_safe], dtype=np.float64)
+        p_ab_s = np.array([pos_s[0], pos_s[1], z_safe], dtype=np.float64)
+        p_ab_m = np.array([mid_xy[0], mid_xy[1], z_safe], dtype=np.float64)
+
+        q_ab_g = _try_ik(p_ab_g, rot_g, goal_q) if ("overhead_top_down" not in seen_ids or "overhead_u_arch" not in seen_ids) else None
+        q_ab_s = _try_ik(p_ab_s, rot_s, start_q) if ("overhead_lift_first" not in seen_ids or "overhead_u_arch" not in seen_ids) else None
+
+        if "overhead_u_arch" not in seen_ids and q_ab_s is not None and q_ab_g is not None:
+            if _seg_ok(start_q, q_ab_s) and _seg_ok(q_ab_s, q_ab_g) and _seg_ok(q_ab_g, goal_q):
+                _add_candidate(
+                    "overhead_u_arch",
+                    "⌒ Vòm chữ U (Nhấc → Bay qua → Hạ)",
+                    "Chuẩn gắp–thả",
+                    "overhead_top_down",
+                    f"Nhấc thẳng lên Z≈{z_safe:.0f} mm, bay qua trên object rồi hạ thẳng từ trên xuống.",
+                    [start_q, q_ab_s, q_ab_g, goal_q],
+                )
+        if "overhead_top_down" not in seen_ids and q_ab_g is not None:
+            if _seg_ok(start_q, q_ab_g) and _seg_ok(q_ab_g, goal_q):
+                _add_candidate(
+                    "overhead_top_down",
+                    "⬇ Tiếp cận từ trên xuống điểm đích",
+                    "Ít điểm",
+                    "overhead_top_down",
+                    f"Đi lên phía trên điểm đích (Z≈{z_safe:.0f} mm) rồi hạ thẳng xuống.",
+                    [start_q, q_ab_g, goal_q],
+                )
+        if "overhead_lift_first" not in seen_ids and q_ab_s is not None:
+            if _seg_ok(start_q, q_ab_s) and _seg_ok(q_ab_s, goal_q):
+                _add_candidate(
+                    "overhead_lift_first",
+                    "⬆ Nhấc thẳng lên trước rồi qua",
+                    "Ít điểm",
+                    "overhead_top_down",
+                    f"Nhấc thẳng lên Z≈{z_safe:.0f} mm trước khi sang điểm đích.",
+                    [start_q, q_ab_s, goal_q],
+                )
+        if "overhead_mid_arch" not in seen_ids:
+            q_ab_m = _try_ik(p_ab_m, rot_s, start_q) or _try_ik(p_ab_m, rot_g, goal_q)
+            if q_ab_m is not None and _seg_ok(start_q, q_ab_m) and _seg_ok(q_ab_m, goal_q):
+                _add_candidate(
+                    "overhead_mid_arch",
+                    "⤢ Vòng cao qua giữa vật thể",
+                    "Mượt",
+                    "overhead_top_down",
+                    f"Vòng qua đỉnh Z≈{z_safe:.0f} mm phía trên vật thể rồi tới đích.",
+                    [start_q, q_ab_m, goal_q],
+                )
+
+    # --- Side-bypass Left / Right candidates in XY ---
+    vec_xy = np.array([pos_g[0] - pos_s[0], pos_g[1] - pos_s[1]], dtype=np.float64)
+    norm_xy = float(np.linalg.norm(vec_xy))
+    if norm_xy > 15.0:
+        perp = np.array([-vec_xy[1] / norm_xy, vec_xy[0] / norm_xy], dtype=np.float64)
+        base_z = float(0.5 * (pos_s[2] + pos_g[2]))
+        for sign, cid, title in ((1.0, "side_left_bypass", "↩ Vòng ngang bên trái"), (-1.0, "side_right_bypass", "↪ Vòng ngang bên phải")):
+            for off in (85.0, 125.0, 165.0):
+                p_side = np.array([mid_xy[0] + sign * perp[0] * off, mid_xy[1] + sign * perp[1] * off, base_z], dtype=np.float64)
+                q_side = _try_ik(p_side, rot_s, start_q) or _try_ik(p_side, rot_g, goal_q)
+                if q_side is not None and _seg_ok(start_q, q_side) and _seg_ok(q_side, goal_q):
+                    _add_candidate(
+                        cid,
+                        title,
+                        "Né ngang",
+                        "side_bypass",
+                        f"Vòng ngang sang {'trái' if sign > 0 else 'phải'} {off:.0f} mm giữ nguyên cao độ Z≈{base_z:.0f} mm.",
+                        [start_q, q_side, goal_q],
+                    )
+                    break
+
+    # --- RRT-Connect free joint-space fallback / extra option ---
+    limits = [
+        [float(dh_table[i].get("min_deg", -180.0)), float(dh_table[i].get("max_deg", 180.0))]
+        for i in range(6)
+    ]
+    rrt_path = _run_rrt_connect(
+        np.array(start_q, dtype=np.float64),
+        np.array(goal_q, dtype=np.float64),
+        limits, dh_table, prepared, tcp_offset,
+        active_margin, link_radii, max_iters, min(1.8, time_budget_sec),
+        floor_z_mm, sim_home_offsets,
+    )
+    if rrt_path is not None:
+        _add_candidate(
+            "rrt_connect",
+            "🧭 Đường né tự do (RRT-Connect)",
+            "Tối ưu khớp",
+            "rrt",
+            f"Tìm đường né 6 trục tự do trong không gian khớp (lề {active_margin:.0f} mm).",
+            [p.tolist() for p in rrt_path],
+        )
+
+    if not alternatives:
+        return {
+            "success": False,
+            "direct_clear": False,
+            "alternatives": [],
+            "message": "Không tìm được phương án né an toàn khả thi (thử giảm lề an toàn hoặc dời vật thể).",
+        }
+
+    return {
+        "success": True,
+        "direct_clear": False,
+        "alternatives": alternatives,
+        "used_margin_mm": active_margin,
+        "message": f"Tìm được {len(alternatives)} phương án né an toàn. Di chuột để xem trước trên 3D, bấm để chọn.",
+    }
+
+
 def plan_collision_free_joint_path(
     start_q: list[float],
     goal_q: list[float],
@@ -910,9 +1574,28 @@ def plan_collision_free_joint_path(
         return {
             "success": True,
             "direct_clear": True,
+            "strategy": "direct",
             "path": [start_q, goal_q],
             "used_margin_mm": active_margin,
             "message": "Đường đi thẳng không chạm vật cản.",
+        }
+
+    # Priority 1: Clean industrial overhead / top-down arch (lift up -> go over -> descend from above)
+    overhead = _plan_overhead_arch_path(
+        start_q, goal_q, dh_table, prepared, tcp_offset,
+        active_margin, link_radii, floor_z_mm, sim_home_offsets,
+    )
+    if overhead is not None:
+        ov_path, ov_msg, ov_z = overhead
+        rounded_ov = [[round(float(v), 2) for v in pt] for pt in ov_path]
+        return {
+            "success": True,
+            "direct_clear": False,
+            "strategy": "overhead_top_down",
+            "overhead_z_mm": ov_z,
+            "path": rounded_ov,
+            "used_margin_mm": active_margin,
+            "message": ov_msg,
         }
 
     limits = [

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LAKRobo6 3D OLP Studio v3.2</title>
-  <link rel="stylesheet" href="css/style.css?v=3.2">
+  <link rel="stylesheet" href="css/style.css?v=4.0">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/TransformControls.js"></script>
@@ -14,18 +14,25 @@
   <!-- TOP STUDIO HEADER BAR -->
   <header>
     <div class="header-left">
-      <div class="brand">
+      <div class="brand" title="LAKRobo6 — Offline Programming & 3D Robotics Studio">
         <div class="brand-icon">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 20V10"></path>
-            <path d="M12 10L6 6"></path>
-            <path d="M6 6L10 3"></path>
-            <circle cx="12" cy="10" r="2"></circle>
-            <rect x="6" y="20" width="12" height="2" rx="1"></rect>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="lakArmGrad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="100%" stop-color="#34d399"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="18.5" width="11" height="2.6" rx="1.3" fill="url(#lakArmGrad)" opacity="0.9"/>
+            <path d="M9.5 18.5V13.8L14.2 9.2L17.4 6.8" stroke="url(#lakArmGrad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="9.5" cy="13.8" r="2.1" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6"/>
+            <circle cx="14.2" cy="9.2" r="1.8" fill="#0f172a" stroke="#22d3ee" stroke-width="1.5"/>
+            <path d="M17.4 4.2L20 5.4M18.6 8.8L20.8 7.2" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"/>
+            <circle cx="17.6" cy="6.6" r="1.15" fill="#34d399"/>
           </svg>
         </div>
         <h1>LAKRobo6</h1>
-        <span class="brand-ver">v3.2</span>
+        <span class="brand-ver">3.2</span>
       </div>
 
       <div class="menubar">
@@ -63,11 +70,9 @@
 
         <div class="model-selector-box">
           <span>Model</span>
-          <select id="robot-model-select" title="Chọn Model cánh tay robot">
+          <select id="robot-model-select" title="Chọn Model robot (Xóa / Delete File trong menu File ▾)">
             <option value="lakrobo6_default">LAKRobo6 Mặc Định</option>
           </select>
-          <button id="btn-header-unlist-model" class="btn btn-ghost" style="color:#fbbf24;padding:2px 6px;font-size:11px;" title="Xóa Model khỏi danh sách hiển thị (Giữ nguyên file .json trên ổ đĩa)">✕ Xóa</button>
-          <button id="btn-header-delete-file" class="btn btn-ghost" style="color:#f87171;padding:2px 6px;font-size:11px;" title="Delete File — Xóa hẳn file .json của Model này khỏi ổ đĩa">🗑 Delete File</button>
         </div>
       </div>
     </div>
@@ -135,41 +140,38 @@
           <div class="section-card" style="padding:9px 11px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
               <div>
-                <div style="font-size:11.5px;font-weight:700;color:#e2e8f0;">Thông Số Động Học &amp; TCP</div>
-                <div id="dh-sidebar-reach" style="font-size:10px;color:var(--accent);font-family:var(--font-mono);margin-top:1px;">Bấm để mở cửa sổ Bảng DH nổi</div>
+                <div style="font-size:11.5px;font-weight:700;color:#e2e8f0;">Động Học &amp; TCP</div>
+                <div id="dh-sidebar-reach" style="font-size:10px;color:var(--accent);font-family:var(--font-mono);margin-top:1px;">Bảng DH nổi</div>
               </div>
               <button type="button" id="btn-toggle-dh-panel" class="btn btn-primary" style="padding:5px 10px;font-size:11px;">
-                📐 Bảng DH &amp; TCP
+                📐 Bảng DH
               </button>
             </div>
           </div>
 
           <div class="section-card">
-            <div class="section-title">
-              <span>Cấu Trúc Cánh Tay (Part 0 → 6)</span>
+            <div class="section-title" title="Gắn .stl cho từng khâu. Nhấp Part trên 3D để kéo / xoay.">
+              <span>Khâu &amp; STL (0–6)</span>
               <div style="display:flex;gap:4px;">
-                <button id="btn-restore-default-parts" class="btn" style="padding:3px 7px;font-size:10px;">Khối mẫu</button>
-                <button id="btn-clear-all-parts" class="btn btn-danger" style="padding:3px 7px;font-size:10px;">Xóa hết</button>
+                <button id="btn-restore-default-parts" class="btn" style="padding:3px 7px;font-size:10px;">Mẫu</button>
+                <button id="btn-clear-all-parts" class="btn btn-danger" style="padding:3px 7px;font-size:10px;">Xóa</button>
               </div>
             </div>
-            <p class="section-hint">
-              Gắn file <code>.stl</code> cho từng khâu. Nhấp trực tiếp lên Part trên 3D để hiện Gốc riêng (🟡) cùng mũi tên Kéo + vòng Xoay.
-            </p>
             <div class="part-tree-list" id="part-tree-list"></div>
           </div>
 
           <div class="section-card">
             <div class="section-title">
-              <span>🔧 Lắp &amp; Căn Chỉnh Tool (Mặt Bích J6)</span>
+              <span>Tool (Mặt Bích J6)</span>
             </div>
             <div style="display:flex;gap:5px;align-items:center;margin-bottom:6px;">
-              <select id="tool-library-select" class="num-input" style="flex:1;text-align:left;font-weight:600;color:#38bdf8;" title="Chọn Tool gắn trên mặt bích J6 — tự động nạp mô hình STL, TCP & giao diện điều khiển riêng">
-                <option value="gripper_s3003_mgn7c">🤏 Tay Gắp Servo S3003 (MGN7C 0–60mm)</option>
+              <select id="tool-library-select" class="num-input" style="flex:1;text-align:left;font-weight:600;color:#38bdf8;" title="Chọn Tool gắn trên mặt bích J6">
+                <option value="gripper_s3003_mgn7c">🤏 Tay Gắp S3003 (0–60mm)</option>
               </select>
             </div>
             <div id="tool-profile-desc" style="font-size:10px;color:var(--text-dim);margin-bottom:6px;line-height:1.35;"></div>
             <details id="tool-mount-details" open style="padding:5px 7px;border-radius:6px;background:rgba(148,163,184,0.08);border:1px solid rgba(148,163,184,0.2);">
-              <summary style="cursor:pointer;font-size:10.5px;color:#cbd5e1;font-weight:600;">📐 Dời vị trí &amp; Xoay Tool trên mặt bích J6</summary>
+              <summary style="cursor:pointer;font-size:10.5px;color:#cbd5e1;font-weight:600;">Dời &amp; xoay trên J6</summary>
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:6px;">
                 <div><label style="font-size:9px;color:#f87171;">ΔX (mm)</label><input type="number" id="tool-mo-dx" class="num-input" style="width:100%;" step="1" value="0"></div>
                 <div><label style="font-size:9px;color:#4ade80;">ΔY (mm)</label><input type="number" id="tool-mo-dy" class="num-input" style="width:100%;" step="1" value="-27.05"></div>
@@ -235,27 +237,25 @@
           </div>
 
           <div class="section-card">
-            <div class="section-title"><span>Tên &amp; Nơi Lưu Model Cánh Tay</span></div>
-            <input type="text" id="assembly-model-name" class="num-input" style="width:100%;text-align:left;padding:6px 8px;" placeholder="VD: Robot 6-DOF v2...">
+            <div class="section-title"><span>Lưu Model</span></div>
+            <input type="text" id="assembly-model-name" class="num-input" style="width:100%;text-align:left;padding:6px 8px;" placeholder="Tên model...">
             <div id="model-save-path-hint" style="font-size:10px;color:var(--text-dim);font-family:var(--font-mono);word-break:break-all;line-height:1.35;">
-              📁 Chưa chọn thư mục lưu — Bấm Lưu để chọn thư mục
+              Chưa chọn thư mục lưu
             </div>
             <div style="display:flex;gap:5px;">
-              <button id="btn-assembly-save" class="btn btn-success" style="flex:1;justify-content:center;" title="Lưu Model (Lần đầu sẽ mở hộp thoại chọn thư mục lưu)">💾 Lưu</button>
-              <button id="btn-assembly-choose-folder" class="btn" style="padding:6px 9px;" title="Chọn thư mục khác để lưu file (.robot.json)">📁 Chọn nơi lưu...</button>
+              <button id="btn-assembly-save" class="btn btn-success" style="flex:1;justify-content:center;" title="Lưu Model (Ctrl+S)">💾 Lưu</button>
+              <button id="btn-assembly-choose-folder" class="btn" style="padding:6px 9px;" title="Chọn thư mục lưu file .robot.json">📁</button>
             </div>
             <div style="display:flex;gap:5px;margin-top:5px;">
-              <button id="btn-assembly-unlist" class="btn" style="flex:1;justify-content:center;color:#fbbf24;border-color:rgba(245,158,11,0.3);" title="Xóa Model khỏi danh sách chọn (File .json vẫn giữ nguyên trên máy)">✕ Xóa khỏi list</button>
-              <button id="btn-assembly-delete-file" class="btn btn-danger" style="flex:1;justify-content:center;" title="Xóa hẳn file .json của Model này khỏi ổ đĩa">🗑 Delete File</button>
+              <button id="btn-assembly-unlist" class="btn" style="flex:1;justify-content:center;color:#fbbf24;border-color:rgba(245,158,11,0.3);" title="Gỡ khỏi danh sách (giữ nguyên file .json)">✕ Gỡ list</button>
+              <button id="btn-assembly-delete-file" class="btn btn-danger" style="flex:1;justify-content:center;" title="Xóa vĩnh viễn file .json">🗑 Xóa file</button>
             </div>
           </div>
 
-          <div class="section-card">
-            <div class="section-title"><span>Phân biệt Gốc Cứng &amp; Gốc Part</span></div>
-            <div class="section-hint" style="display:flex;flex-direction:column;gap:5px;">
-              <div>⚪ <b>Gốc Cứng Cố Định (0,0,0):</b> Trục màu <b style="color:#cbd5e1;">Trắng-Bạc kim loại</b> cố định dưới sàn (<code>X₀, Y₀, Z₀</code>).</div>
-              <div>🟡 <b>Gốc Part đang chọn:</b> Tâm <b>Vàng Kim</b> kèm 1 bộ trục Kéo + Xoay chuẩn <b style="color:#ff5252;">X Đỏ</b> · <b style="color:#4ade80;">Y Xanh lá</b> · <b style="color:#38bdf8;">Z Xanh dương</b>.</div>
-            </div>
+          <div class="origin-legend-pill">
+            <span>⚪ Gốc sàn (0,0,0)</span>
+            <span style="opacity:0.4;">·</span>
+            <span>🟡 Gốc Part đang chọn</span>
           </div>
         </div>
 
@@ -347,7 +347,7 @@
                     <input type="checkbox" id="chk-show-3d-gripper" checked> Hiện hàm kẹp 3D
                   </label>
                   <div style="display:flex;gap:4px;">
-                    <button type="button" id="btn-toggle-grip-cal" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;color:#38bdf8;border:1px solid rgba(56,189,248,0.35);" title="Mở thanh dò góc quay thực tế của Servo S3003 (0°–180°) để chốt chính xác điểm Đóng 0mm, Giữa 30mm và Mở 60mm cho cơ cấu 4 khâu">🎯 Dò mốc 4 khâu</button>
+                    <button type="button" id="btn-toggle-grip-cal" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;color:#38bdf8;border:1px solid rgba(56,189,248,0.35);" title="Mở thanh dò góc quay thực tế của Servo S3003 (0°–180°) để chốt 2 mốc Đóng 0mm và Mở 60mm (khoảng giữa tự sinh)">🎯 Calib 0–60mm</button>
                     <button type="button" id="btn-grip-release" class="btn btn-ghost" style="padding:2px 6px;font-size:10px;color:#fbbf24;border:1px solid rgba(251,191,36,0.3);" title="Ngắt xung PWM chân PE12 ($GRIP,OFF) để servo S3003 nghỉ">⚡ Nhả</button>
                   </div>
                 </div>
@@ -364,15 +364,14 @@
                     <button type="button" id="btn-probe-inc" class="btn" style="padding:2px 7px;font-size:10px;" title="Tăng 25 µs (~2.2°)">+</button>
                   </div>
                   <div style="font-size:9.5px;color:var(--text-dim);margin-bottom:5px;line-height:1.35;">
-                    Kéo thanh xanh ở trên để quay trực tiếp S3003 ngoài đời tới đúng vị trí cơ khí rồi bấm chốt mốc:
+                    Kéo thanh xanh để dò góc thực tế rồi chốt 2 mốc <b>0 mm</b> &amp; <b>60 mm</b> (trong khoảng đó tự sinh):
                   </div>
-                  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:5px;">
-                    <button type="button" id="btn-set-grip-0" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(248,113,113,0.5);color:#fca5a5;" title="Lưu góc servo hiện tại làm mốc Đóng kín 0 mm">📌 Chốt 0mm</button>
-                    <button type="button" id="btn-set-grip-30" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(251,191,36,0.5);color:#fde68a;" title="Lưu góc servo hiện tại làm mốc mở 30 mm (bù phi tuyến cơ cấu 4 khâu chính xác 100%)">📌 Chốt 30mm</button>
-                    <button type="button" id="btn-set-grip-60" class="btn" style="justify-content:center;padding:4px 2px;font-size:9.5px;border-color:rgba(52,211,153,0.5);color:#6ee7b7;" title="Lưu góc servo hiện tại làm mốc Mở hết 60 mm">📌 Chốt 60mm</button>
+                  <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;margin-bottom:5px;">
+                    <button type="button" id="btn-set-grip-0" class="btn" style="justify-content:center;padding:4px 4px;font-size:10px;border-color:rgba(248,113,113,0.5);color:#fca5a5;" title="Lưu góc servo hiện tại làm mốc Đóng kín 0 mm">📌 Chốt Đóng (0mm)</button>
+                    <button type="button" id="btn-set-grip-60" class="btn" style="justify-content:center;padding:4px 4px;font-size:10px;border-color:rgba(52,211,153,0.5);color:#6ee7b7;" title="Lưu góc servo hiện tại làm mốc Mở hết 60 mm">📌 Chốt Mở (60mm)</button>
                   </div>
                   <div id="grip-cal-summary" style="font-size:9.5px;font-family:var(--font-mono);color:#94a3b8;text-align:center;">
-                    0mm: 550µs · 30mm: 883µs · 60mm: 1550µs
+                    0mm: 550µs · 60mm: 1550µs (tự sinh)
                   </div>
                 </div>
               </div>
@@ -840,8 +839,7 @@
 
           <!-- Sub-pane 2: TCP Offset -->
           <div id="dh-subpane-tcp" style="display:none;">
-            <p class="section-hint" style="margin-bottom:8px;">Độ lệch từ tâm mặt bích J6 đến mũi công cụ thực tế (Gripper / Mỏ hàn / Đầu hút):</p>
-            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:10px;">
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:10px;" title="Độ lệch từ mặt bích J6 đến mũi công cụ thực tế">
               <div><label style="font-size:10px;color:#f87171;">X (mm)</label><input type="number" id="tcp-off-x" class="num-input" style="width:100%;" value="0" step="1"></div>
               <div><label style="font-size:10px;color:#4ade80;">Y (mm)</label><input type="number" id="tcp-off-y" class="num-input" style="width:100%;" value="0" step="1"></div>
               <div><label style="font-size:10px;color:#60a5fa;">Z (mm)</label><input type="number" id="tcp-off-z" class="num-input" style="width:100%;" value="65" step="1"></div>
@@ -1021,9 +1019,9 @@
         <!-- Kịch bản quỹ đạo -->
         <div class="section-card">
           <div class="section-title collapsible-header">
-            <span>▼ Chương Trình Quỹ Đạo (OLP)</span>
+            <span>▼ Quỹ Đạo (OLP)</span>
             <div style="display:flex;align-items:center;gap:6px;">
-              <button type="button" id="btn-motion-guide" class="btn btn-ghost" style="padding:1px 6px;font-size:10px;color:#fbbf24;border:1px solid rgba(245,158,11,0.35);" title="Xem giải thích MoveJ, MoveL, MoveC">? MoveJ/L/C</button>
+              <button type="button" id="btn-motion-guide" class="btn btn-ghost" style="padding:1px 6px;font-size:10px;color:#fbbf24;border:1px solid rgba(245,158,11,0.35);" title="Giải thích MoveJ, MoveL, MoveC">?</button>
               <span id="waypoint-count" style="font-size:10.5px;color:var(--accent);">0 Điểm</span>
             </div>
           </div>
@@ -1074,11 +1072,14 @@
             </div>
 
             <div style="display:flex;gap:5px;margin-top:6px;">
-              <button id="btn-check-collision" class="btn" style="flex:1;justify-content:center;" title="Kiểm tra va chạm theo đúng quỹ đạo MoveJ/MoveL/MoveC & tự va chạm đế">🔍 Quét va chạm</button>
-              <button id="btn-auto-avoid" class="btn btn-warning" style="flex:1;justify-content:center;" title="Tự sinh đường đi né vật cản RRT-Connect">🛡 Né vật cản</button>
+              <button id="btn-check-collision" class="btn" style="flex:1;justify-content:center;" title="Quét va chạm theo MoveJ/MoveL/MoveC, sàn & thân máy">🔍 Quét</button>
+              <button id="btn-auto-approach" class="btn" style="flex:1;justify-content:center;border-color:rgba(34,211,238,0.45);color:#67e8f9;" title="Tự thêm điểm chờ trên cao & hạ/nhấc thẳng từ trên xuống">⬆ Trên xuống</button>
+              <button id="btn-auto-avoid" class="btn btn-warning" style="flex:1;justify-content:center;" title="Xem & chọn các phương án né vật cản trên 3D">🛡 Né cản</button>
             </div>
 
             <div id="collision-report" class="collision-report" style="margin-top:6px;"></div>
+
+            <div id="avoid-options-panel" class="avoid-options-panel" style="display:none;margin-top:6px;"></div>
 
             <div style="display:flex;gap:5px;margin-top:6px;">
               <button id="btn-export-gcode" class="btn" style="flex:1;justify-content:center;">💾 Xuất G-code</button>
@@ -1099,35 +1100,92 @@
           </div>
         </div>
 
-        <!-- Vật cản (Hộp OBB / Trụ / STL tách file nhẹ) -->
+        <!-- Phôi & Tương tác Công cụ (Pick & Place) -->
         <div class="section-card">
           <div class="section-title collapsible-header">
-            <span>▼ Vật Cản (Workcell)</span>
-            <label style="font-size:10px;color:var(--text-dim);font-weight:500;display:flex;align-items:center;gap:4px;cursor:pointer;">
-              <input type="checkbox" id="chk-show-safety-env"> Vùng an toàn
-            </label>
+            <span>▼ Phôi</span>
           </div>
           <div class="section-body">
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;margin-bottom:7px;">
-              <button id="btn-add-prim-box" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">+ Hộp cản</button>
-              <button id="btn-add-prim-cyl" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">+ Trụ cản</button>
-              <button id="btn-open-cad-modal" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;">+ STL</button>
+              <button type="button" id="btn-add-wp-box" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Thêm phôi hộp">+ Hộp</button>
+              <button type="button" id="btn-add-wp-cyl" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Thêm phôi trụ">+ Trụ</button>
+              <button type="button" id="btn-add-wp-stl" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;border-color:rgba(16,185,129,0.4);color:#6ee7b7;" title="Nhập phôi STL">+ STL</button>
+              <input type="file" id="inp-workpiece-stl" accept=".stl" style="display:none;">
             </div>
-            <div id="workcell-objects-list" style="font-size:11px;color:var(--text-dim);max-height:140px;overflow-y:auto;">
-              Chưa có vật cản nào.
+            <div id="workpiece-objects-list" style="font-size:11px;color:var(--text-dim);max-height:110px;overflow-y:auto;margin-bottom:6px;">
+              Chưa có phôi.
+            </div>
+
+            <div id="workpiece-tool-interact-box" style="display:none;padding:7px;border-radius:7px;background:rgba(34,211,238,0.07);border:1px solid rgba(34,211,238,0.35);">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+                <span id="wp-interact-title" style="font-size:10.5px;font-weight:700;color:#22d3ee;">🎯 Tool tại Phôi</span>
+                <button type="button" id="btn-wp-ghost-hide" class="btn" style="padding:1px 6px;font-size:10px;">Ẩn</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-bottom:5px;">
+                <button type="button" class="btn wp-orient-btn" data-rpy="180,0,0" style="justify-content:center;padding:3px 2px;font-size:9.5px;" title="Từ trên xuống (-Z)">⬇ Trên</button>
+                <button type="button" class="btn wp-orient-btn" data-rpy="0,90,0" style="justify-content:center;padding:3px 2px;font-size:9.5px;" title="Ngang (+X)">➡ +X</button>
+                <button type="button" class="btn wp-orient-btn" data-rpy="0,-90,0" style="justify-content:center;padding:3px 2px;font-size:9.5px;" title="Ngang (-X)">⬅ -X</button>
+                <button type="button" class="btn wp-orient-btn" data-rpy="0,0,0" style="justify-content:center;padding:3px 2px;font-size:9.5px;" title="Ngửa (+Z)">⬆ +Z</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:5px;">
+                <div><label style="font-size:9px;color:#f87171;">X (mm)</label><input type="number" id="wp-ghost-x" class="num-input" style="width:100%;" step="2"></div>
+                <div><label style="font-size:9px;color:#4ade80;">Y (mm)</label><input type="number" id="wp-ghost-y" class="num-input" style="width:100%;" step="2"></div>
+                <div><label style="font-size:9px;color:#60a5fa;">Z (mm)</label><input type="number" id="wp-ghost-z" class="num-input" style="width:100%;" step="2"></div>
+                <div><label style="font-size:9px;color:var(--text-dim);">Roll (°)</label><input type="number" id="wp-ghost-r" class="num-input" style="width:100%;" step="5"></div>
+                <div><label style="font-size:9px;color:var(--text-dim);">Pitch (°)</label><input type="number" id="wp-ghost-p" class="num-input" style="width:100%;" step="5"></div>
+                <div><label style="font-size:9px;color:var(--text-dim);">Yaw (°)</label><input type="number" id="wp-ghost-yaw" class="num-input" style="width:100%;" step="5"></div>
+              </div>
+              <button type="button" id="btn-wp-move-robot-ik" class="btn btn-primary" style="width:100%;justify-content:center;padding:4px 6px;font-size:10.5px;margin-bottom:5px;">🤖 Đi tới (IK)</button>
+              <div style="display:flex;gap:4px;align-items:center;margin-bottom:5px;">
+                <span style="font-size:9.5px;color:var(--text-dim);white-space:nowrap;">Tác vụ:</span>
+                <select id="wp-interact-tool-action" class="num-input" style="flex:1;text-align:left;font-size:10px;">
+                  <option value="close">🔒 Đóng kẹp</option>
+                  <option value="open">🔓 Mở kẹp</option>
+                  <option value="none">Không kèm</option>
+                </select>
+              </div>
+              <label style="display:flex;align-items:center;gap:5px;font-size:10px;color:#67e8f9;margin-bottom:5px;cursor:pointer;" title="Tự thêm điểm chờ trên cao (+65 mm) & hạ/nhấc thẳng">
+                <input type="checkbox" id="chk-wp-auto-approach" checked>
+                <span>⬆ Tiếp cận trên cao (+65mm)</span>
+              </label>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;">
+                <button type="button" id="btn-wp-teach-movej" class="btn" style="justify-content:center;padding:4px 2px;font-size:10px;border-color:rgba(56,189,248,0.45);color:#7dd3fc;">+ MoveJ</button>
+                <button type="button" id="btn-wp-teach-movel" class="btn" style="justify-content:center;padding:4px 2px;font-size:10px;border-color:rgba(16,185,129,0.45);color:#6ee7b7;">+ MoveL</button>
+                <button type="button" id="btn-wp-teach-movec" class="btn" style="justify-content:center;padding:4px 2px;font-size:10px;border-color:rgba(192,132,252,0.45);color:#d8b4fe;">+ MoveC</button>
+              </div>
             </div>
           </div>
         </div>
 
-        <!-- Terminal USB (Có thanh kéo chỉnh chiều cao) -->
+        <!-- Vật cản (Hộp OBB / Trụ / STL tách file nhẹ) -->
         <div class="section-card">
           <div class="section-title collapsible-header">
-            <span>▼ Terminal STM32</span>
-            <button id="btn-clear-term" class="btn btn-ghost" style="font-size:10px;">Xóa log</button>
+            <span>▼ Vật Cản</span>
+            <label style="font-size:10px;color:var(--text-dim);font-weight:500;display:flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" id="chk-show-safety-env"> An toàn
+            </label>
+          </div>
+          <div class="section-body">
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;margin-bottom:7px;">
+              <button id="btn-add-prim-box" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;" title="Thêm hộp cản">+ Hộp</button>
+              <button id="btn-add-prim-cyl" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;" title="Thêm trụ cản">+ Trụ</button>
+              <button id="btn-open-cad-modal" class="btn" style="justify-content:center;padding:4px 4px;font-size:10.5px;" title="Nhập vật cản STL">+ STL</button>
+            </div>
+            <div id="workcell-objects-list" style="font-size:11px;color:var(--text-dim);max-height:140px;overflow-y:auto;">
+              Chưa có vật cản.
+            </div>
+          </div>
+        </div>
+
+        <!-- Terminal USB -->
+        <div class="section-card">
+          <div class="section-title collapsible-header">
+            <span>▼ Terminal</span>
+            <button id="btn-clear-term" class="btn btn-ghost" style="font-size:10px;">Xóa</button>
           </div>
           <div class="section-body">
             <div class="terminal-box" id="serial-terminal">
-              <div class="term-line"><span class="term-dir sys">[SYS]</span> <span class="term-msg">LAKRobo6 Studio v3.2 sẵn sàng (Chế độ Mô Phỏng An Toàn).</span></div>
+              <div class="term-line"><span class="term-dir sys">[SYS]</span> <span class="term-msg">LAKRobo6 v3.2 sẵn sàng.</span></div>
             </div>
             <div class="vertical-resizer" id="resizer-terminal" title="Kéo lên/xuống để thay đổi chiều cao khung Terminal"></div>
             <div style="display:flex;gap:4px;margin-top:6px;">

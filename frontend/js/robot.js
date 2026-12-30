@@ -2318,6 +2318,113 @@ class RobotModel {
     };
   }
 
+  _buildToolTargetGhostMeshes() {
+    if (!this.toolTargetGhost) {
+      this.toolTargetGhost = new THREE.Group();
+      this.toolTargetGhost.name = 'Tool_Target_Ghost';
+      this.toolTargetGhost.userData = { targetType: 'tool_ghost', ignoreMeasure: true };
+      this.scene.add(this.toolTargetGhost);
+    }
+    while (this.toolTargetGhost.children.length > 0) {
+      const ch = this.toolTargetGhost.children[0];
+      this.toolTargetGhost.remove(ch);
+    }
+
+    // Small glowing TCP marker + axes at ghost origin
+    const tipDot = new THREE.Mesh(
+      new THREE.SphereGeometry(4.2, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.85, depthTest: false })
+    );
+    tipDot.renderOrder = 999;
+    this.toolTargetGhost.add(tipDot);
+    const axes = this.createRoboticsAxesHelper(42);
+    this.toolTargetGhost.add(axes);
+
+    // Compute transform from tcpTarget -> mountedToolGroup in flangeNode local space
+    this.root.updateMatrixWorld(true);
+    const ghostBody = new THREE.Group();
+    if (this.mountedToolGroup && this.mountedToolGroup.visible && this.mountedToolGroup.children.length > 0) {
+      this.root.updateMatrixWorld(true);
+      const tcpWorldInv = new THREE.Matrix4().copy(this.tcpTarget.matrixWorld).invert();
+      const toolWorldInv = new THREE.Matrix4().copy(this.mountedToolGroup.matrixWorld).invert();
+      const relMat = new THREE.Matrix4().multiplyMatrices(tcpWorldInv, this.mountedToolGroup.matrixWorld);
+      relMat.decompose(ghostBody.position, ghostBody.quaternion, ghostBody.scale);
+
+      const ghostMat = new THREE.MeshStandardMaterial({
+        color: 0x22d3ee,
+        emissive: 0x0891b2,
+        emissiveIntensity: 0.35,
+        roughness: 0.35,
+        metalness: 0.2,
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false
+      });
+      this.mountedToolGroup.traverse((obj) => {
+        if (!obj.isMesh || !obj.visible || !obj.geometry) return;
+        const m = new THREE.Mesh(obj.geometry, ghostMat);
+        // Preserve full nested parent transform inside mountedToolGroup!
+        const objRel = new THREE.Matrix4().multiplyMatrices(toolWorldInv, obj.matrixWorld);
+        objRel.decompose(m.position, m.quaternion, m.scale);
+        m.userData = { targetType: 'tool_ghost', ignoreMeasure: true };
+        ghostBody.add(m);
+      });
+    } else if (this.tcpGripperVisual) {
+      const clone = this.tcpGripperVisual.clone();
+      clone.visible = true;
+      clone.traverse((c) => {
+        if (c.isMesh && c.material) {
+          c.material = c.material.clone();
+          c.material.transparent = true;
+          c.material.opacity = 0.5;
+          c.material.color.setHex(0x22d3ee);
+        }
+      });
+      ghostBody.add(clone);
+    }
+    this.toolTargetGhost.add(ghostBody);
+  }
+
+  showToolTargetGhost(pose = null) {
+    this._buildToolTargetGhostMeshes();
+    if (pose) {
+      this.setToolTargetGhostPose(pose);
+    } else {
+      this.setToolTargetGhostPose(this.getTCPWorldPose());
+    }
+    this.toolTargetGhost.visible = true;
+    return this.toolTargetGhost;
+  }
+
+  setToolTargetGhostPose(pose) {
+    if (!this.toolTargetGhost || !pose) return;
+    const r = (deg) => THREE.MathUtils.degToRad(deg || 0);
+    this.toolTargetGhost.position.set(pose.x || 0, pose.z || 0, -(pose.y || 0));
+    this.toolTargetGhost.rotation.set(r(pose.roll), r(pose.yaw), r(-(pose.pitch || 0)), 'YZX');
+    this.toolTargetGhost.updateMatrixWorld(true);
+  }
+
+  hideToolTargetGhost() {
+    if (this.toolTargetGhost) {
+      this.toolTargetGhost.visible = false;
+    }
+  }
+
+  getToolTargetGhostTCPWorldPose() {
+    if (!this.toolTargetGhost) return null;
+    this.toolTargetGhost.updateMatrixWorld(true);
+    const p = this.toolTargetGhost.position;
+    const euler = new THREE.Euler().setFromQuaternion(this.toolTargetGhost.quaternion, 'YZX');
+    return {
+      x: Math.round(p.x * 100) / 100,
+      y: Math.round(-p.z * 100) / 100,
+      z: Math.round(p.y * 100) / 100,
+      roll: Math.round(THREE.MathUtils.radToDeg(euler.x) * 100) / 100,
+      pitch: Math.round(-THREE.MathUtils.radToDeg(euler.z) * 100) / 100,
+      yaw: Math.round(THREE.MathUtils.radToDeg(euler.y) * 100) / 100
+    };
+  }
+
   /**
    * Khi nạp STL vào Part:
    * - Tự động quy đổi từ hệ CAD Z-up (X, Y, Z_up) sang hệ Robotics bàn tay phải (rotateX(-90°))

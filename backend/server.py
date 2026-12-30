@@ -44,6 +44,7 @@ from .kinematics.inverse import inverse_kinematics
 from .kinematics.trajectory import plan_move_j, plan_move_l, plan_move_c, plan_full_program
 from .kinematics.collision_planner import (
     plan_collision_free_joint_path,
+    plan_avoidance_alternatives,
     check_configuration_collision,
     check_trajectory_collision,
 )
@@ -717,6 +718,7 @@ class AvoidanceRequest(BaseModel):
     max_iters: int = 2000
     time_budget_sec: float = 4.0
     floor_z_mm: float = 5.0
+    force_alternatives: bool = False
 
 
 @app.post("/api/plan_avoidance")
@@ -739,10 +741,31 @@ def plan_avoidance_endpoint(req: AvoidanceRequest):
     return res
 
 
+@app.post("/api/plan_avoidance_alternatives")
+def plan_avoidance_alternatives_endpoint(req: AvoidanceRequest):
+    dh = req.dh_table if req.dh_table else get_dh_table_deg()
+    sim_off = req.sim_home_offsets if req.sim_home_offsets is not None else get_sim_home_offsets()
+    return plan_avoidance_alternatives(
+        req.start_joints,
+        req.goal_joints,
+        dh,
+        req.obstacles,
+        req.tcp_offset,
+        req.safety_margin_mm,
+        max_iters=min(req.max_iters, 1400),
+        link_radii=req.link_radii,
+        time_budget_sec=min(req.time_budget_sec, 2.2),
+        floor_z_mm=req.floor_z_mm,
+        sim_home_offsets=sim_off,
+        force_alternatives=req.force_alternatives,
+    )
+
+
 class CollisionCheckRequest(BaseModel):
     joints: list[float] | None = None
     waypoints: list[dict] | None = None
     obstacles: list[dict]
+    workpieces: list[dict] | None = None
     dh_table: list[dict] | None = None
     tcp_offset: list[float] | None = None
     sim_home_offsets: list[float] | None = None
@@ -760,17 +783,19 @@ def check_collision_endpoint(req: CollisionCheckRequest):
             waypoints=req.waypoints,
             dh_table=dh,
             obstacles=req.obstacles,
+            workpieces=req.workpieces,
             tcp_offset=req.tcp_offset,
             safety_margin_mm=req.safety_margin_mm,
             link_radii=req.link_radii,
             floor_z_mm=req.floor_z_mm,
             sim_home_offsets=sim_off,
         )
+    all_obs = list(req.obstacles or []) + list(req.workpieces or [])
     q = req.joints if req.joints is not None else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     return check_configuration_collision(
         joints_deg=q,
         dh_table=dh,
-        obstacles=req.obstacles,
+        obstacles=all_obs,
         tcp_offset=req.tcp_offset,
         safety_margin_mm=req.safety_margin_mm,
         link_radii=req.link_radii,
@@ -802,6 +827,31 @@ def plan_trajectory_endpoint(req: PlanProgramRequest):
         dh_table=req.dh_table,
         sim_home_offsets=req.sim_home_offsets,
         use_quintic=req.use_quintic,
+    )
+
+
+class IKRequest(BaseModel):
+    pose: dict
+    current_joints: list[float] | None = None
+    tcp_offset: list[float] | None = None
+    sim_home_offsets: list[float] | None = None
+
+
+@app.post("/api/ik")
+def solve_ik_endpoint(req: IKRequest):
+    pose = req.pose or {}
+    cur_q = req.current_joints or [0, 0, 0, 0, 0, 0]
+    tcp_off = req.tcp_offset or [0, 0, 0, 0, 0, 0]
+    return inverse_kinematics(
+        float(pose.get("x", 0)),
+        float(pose.get("y", 0)),
+        float(pose.get("z", 0)),
+        float(pose.get("roll", 0)),
+        float(pose.get("pitch", 0)),
+        float(pose.get("yaw", 0)),
+        cur_q,
+        tcp_off,
+        sim_home_offsets=req.sim_home_offsets,
     )
 
 

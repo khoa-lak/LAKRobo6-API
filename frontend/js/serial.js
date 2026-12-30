@@ -196,9 +196,8 @@ class SerialUI {
 
     try {
       await fetch('/api/emergency_stop', { method: 'POST' });
-      this.setEnableButtonState(false);
       this.setEStopButtonState(true);
-      this.logMessage("ERR", "⛔ DỪNG KHẨN CẤP (E-STOP) ĐÃ ĐƯỢC KÍCH HOẠT! Bấm lại nút để tắt E-STOP (M999).");
+      this.logMessage("ERR", "⛔ DỪNG KHẨN CẤP (E-STOP) ĐÃ ĐƯỢC KÍCH HOẠT — Đã dừng chuyển động, vẫn giữ Enable (EN) khóa vị trí! Bấm lại nút để tắt E-STOP (M999).");
     } catch (e) {
       alert("Lỗi E-Stop: " + e.message);
     }
@@ -271,7 +270,7 @@ class SerialUI {
     if (direction === 'RX' && typeof msg === 'string') {
       if (msg.includes('INFO:HOMING_START') || msg.includes('OK:MOTORS_ON') || msg.includes('EN=1')) {
         this.setEnableButtonState(true);
-      } else if (msg.includes('OK:MOTORS_OFF') || msg.includes('ERR:ESTOP_') || msg.includes('EN=0')) {
+      } else if (msg.includes('OK:MOTORS_OFF') || msg.includes('EN=0')) {
         this.setEnableButtonState(false);
       }
 
@@ -479,6 +478,39 @@ class SerialUI {
     return this.sendGripperMm(targetMm, false, dwellMs);
   }
 
+  async _sendGripperCommandQueued(cmd, logLabel = null, throttled = false) {
+    if (this._gripTimer) {
+      clearTimeout(this._gripTimer);
+      this._gripTimer = null;
+    }
+    this._gripPendingCmd = { cmd, logLabel, throttled };
+    if (this._gripInFlight) return true;
+
+    this._gripInFlight = true;
+    try {
+      while (this._gripPendingCmd) {
+        const next = this._gripPendingCmd;
+        this._gripPendingCmd = null;
+        this._lastGripSentAt = Date.now();
+        if (!next.throttled && next.logLabel) {
+          this.logMessage('TX', next.logLabel);
+        }
+        try {
+          await fetch('/api/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: next.cmd })
+          });
+        } catch (e) {
+          if (!next.throttled) this.logMessage('ERR', 'Lỗi điều khiển tay gắp S3003: ' + e.message);
+        }
+      }
+    } finally {
+      this._gripInFlight = false;
+    }
+    return true;
+  }
+
   async sendGripperMm(widthMm, throttled = false, dwellMs = 0) {
     if (!this.isConnected || this.estopActive) return false;
     const maxMm = this.getMotorSettings().gripper_max_mm ?? 60;
@@ -486,37 +518,20 @@ class SerialUI {
     const cmd = dwellMs > 0
       ? `$GRIP,${clamped.toFixed(1)},${Math.round(dwellMs)}`
       : `$GRIP,${clamped.toFixed(1)}`;
-
-    const dispatch = async () => {
-      this._lastGripSentAt = Date.now();
-      if (!throttled) this.logMessage('TX', `${cmd} (S3003 PE12)`);
-      try {
-        await fetch('/api/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: cmd })
-        });
-      } catch (e) {
-        if (!throttled) this.logMessage('ERR', 'Lỗi điều khiển tay gắp S3003: ' + e.message);
-      }
-    };
+    const label = `${cmd} (S3003 PE12)`;
 
     if (!throttled) {
-      if (this._gripTimer) {
-        clearTimeout(this._gripTimer);
-        this._gripTimer = null;
-      }
-      await dispatch();
-      return true;
+      return this._sendGripperCommandQueued(cmd, label, false);
     }
-
-    const elapsed = Date.now() - this._lastGripSentAt;
-    if (elapsed >= 65) {
-      dispatch();
-    } else {
-      if (this._gripTimer) clearTimeout(this._gripTimer);
-      this._gripTimer = setTimeout(dispatch, 65 - elapsed);
+    const elapsed = Date.now() - (this._lastGripSentAt || 0);
+    if (elapsed >= 60 && !this._gripInFlight) {
+      return this._sendGripperCommandQueued(cmd, label, true);
     }
+    if (this._gripTimer) clearTimeout(this._gripTimer);
+    this._gripTimer = setTimeout(() => {
+      this._gripTimer = null;
+      this._sendGripperCommandQueued(cmd, label, true);
+    }, Math.max(15, 60 - elapsed));
     return true;
   }
 
@@ -529,31 +544,19 @@ class SerialUI {
     }
     const us = Math.max(400, Math.min(2600, Math.round(parseFloat(pulseUs) || 1500)));
     const cmd = `$GRIP,US,${us}`;
-    const dispatch = async () => {
-      this._lastGripSentAt = Date.now();
-      if (!throttled) this.logMessage('TX', `${cmd} (Dò S3003 PE12)`);
-      try {
-        await fetch('/api/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: cmd })
-        });
-      } catch (e) {
-        if (!throttled) this.logMessage('ERR', 'Lỗi phát thử xung Servo: ' + e.message);
-      }
-    };
+    const label = `${cmd} (Dò S3003 PE12)`;
     if (!throttled) {
-      if (this._gripTimer) { clearTimeout(this._gripTimer); this._gripTimer = null; }
-      await dispatch();
-      return true;
+      return this._sendGripperCommandQueued(cmd, label, false);
     }
-    const elapsed = Date.now() - this._lastGripSentAt;
-    if (elapsed >= 55) {
-      dispatch();
-    } else {
-      if (this._gripTimer) clearTimeout(this._gripTimer);
-      this._gripTimer = setTimeout(dispatch, 55 - elapsed);
+    const elapsed = Date.now() - (this._lastGripSentAt || 0);
+    if (elapsed >= 55 && !this._gripInFlight) {
+      return this._sendGripperCommandQueued(cmd, label, true);
     }
+    if (this._gripTimer) clearTimeout(this._gripTimer);
+    this._gripTimer = setTimeout(() => {
+      this._gripTimer = null;
+      this._sendGripperCommandQueued(cmd, label, true);
+    }, Math.max(15, 55 - elapsed));
     return true;
   }
 
@@ -562,19 +565,14 @@ class SerialUI {
       window.app?.toast?.('⚠️ Chưa kết nối USB STM32!', 'warning');
       return false;
     }
-    this.logMessage('TX', '$GRIP,OFF (Nhả xung PE12)');
-    try {
-      await fetch('/api/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: '$GRIP,OFF' })
-      });
-      window.app?.toast?.('⚡ Đã ngắt xung PWM chân PE12 — Servo S3003 ở trạng thái nghỉ', 'info', 2200);
-      return true;
-    } catch (e) {
-      this.logMessage('ERR', 'Lỗi ngắt xung Servo: ' + e.message);
-      return false;
+    if (this._gripTimer) {
+      clearTimeout(this._gripTimer);
+      this._gripTimer = null;
     }
+    this._gripPendingCmd = null;
+    await this._sendGripperCommandQueued('$GRIP,OFF', '$GRIP,OFF (Nhả xung PE12)', false);
+    window.app?.toast?.('⚡ Đã ngắt xung PWM chân PE12 — Servo S3003 ở trạng thái nghỉ', 'info', 2200);
+    return true;
   }
 
   updateLimitLEDs(states) {
@@ -762,7 +760,10 @@ class SerialUI {
       if (elGripCloseUs && data.gripper_close_us !== undefined) elGripCloseUs.value = data.gripper_close_us;
       if (elGripOpenUs && data.gripper_open_us !== undefined) elGripOpenUs.value = data.gripper_open_us;
       if (elGripMidUs && data.gripper_mid_us !== undefined) elGripMidUs.value = data.gripper_mid_us;
-      if (elGripMode && data.gripper_linkage_mode !== undefined) elGripMode.value = String(data.gripper_linkage_mode);
+      if (elGripMode && data.gripper_linkage_mode !== undefined) {
+        const gm = parseInt(data.gripper_linkage_mode, 10);
+        elGripMode.value = String(gm === 2 ? 3 : gm);
+      }
       window.app?.syncGripperMaxRange?.(data.gripper_max_mm ?? 60);
       window.app?.refreshGripperCalSummary?.();
       if (this.baudSelect && data.baudrate) this.baudSelect.value = String(data.baudrate);

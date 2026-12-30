@@ -817,21 +817,30 @@ class STLManager {
   getWorkcellPayload() {
     const d = (rad) => Math.round(THREE.MathUtils.radToDeg(rad) * 100) / 100;
     const r2 = (v) => Math.round(v * 100) / 100;
+    const tmpEuler = new THREE.Euler();
     return this.workcellObjects
       .filter(o => o.mesh && (o.stl_b64 || o.stl_file || o.kind === 'box' || o.kind === 'cylinder'))
-      .map(o => ({
-        name: o.name,
-        kind: o.kind || 'stl',
-        dims: o.dims || null,
-        stl_file: o.stl_file || null,
-        stl_b64: o.stl_file ? null : (o.stl_b64 || null),
-        auto_center: !!o.auto_center,
-        pos: [r2(o.mesh.position.x), r2(-o.mesh.position.z), r2(o.mesh.position.y)],
-        rot_deg: [d(o.mesh.rotation.x), d(-o.mesh.rotation.z), d(o.mesh.rotation.y)],
-        scale: r2(o.mesh.scale.x || 1.0),
-        // Per-axis scale in Robotics Z-up order: [Sx, Sy, Sz] = [three.x, three.z, three.y]
-        scale_xyz: [r2(o.mesh.scale.x || 1.0), r2(o.mesh.scale.z || 1.0), r2(o.mesh.scale.y || 1.0)]
-      }));
+      .map(o => {
+        // If a workpiece is temporarily parented to TCP during playback, persist its resting home pose (never local TCP offset!).
+        const useHome = o.is_workpiece && o.mesh.parent !== this.scene && o.homePos;
+        const p = useHome ? o.homePos : o.mesh.position;
+        const q = useHome ? (o.homeQuat || o.mesh.quaternion) : o.mesh.quaternion;
+        tmpEuler.setFromQuaternion(q, 'XYZ');
+        return {
+          name: o.name,
+          kind: o.kind || 'stl',
+          dims: o.dims || null,
+          stl_file: o.stl_file || null,
+          stl_b64: o.stl_file ? null : (o.stl_b64 || null),
+          auto_center: !!o.auto_center,
+          pos: [r2(p.x), r2(-p.z), r2(p.y)],
+          rot_deg: [d(tmpEuler.x), d(-tmpEuler.z), d(tmpEuler.y)],
+          scale: r2(o.mesh.scale.x || 1.0),
+          // Per-axis scale in Robotics Z-up order: [Sx, Sy, Sz] = [three.x, three.z, three.y]
+          scale_xyz: [r2(o.mesh.scale.x || 1.0), r2(o.mesh.scale.z || 1.0), r2(o.mesh.scale.y || 1.0)],
+          is_workpiece: !!o.is_workpiece
+        };
+      });
   }
 
   async saveWorkcellToServer() {
@@ -852,63 +861,78 @@ class STLManager {
     }
   }
 
-  addPrimitiveBox() {
+  addPrimitiveBox(isWorkpiece = false) {
     const idx = this.workcellObjects.length + 1;
-    const name = `Hop_Can_${idx}`;
-    const w = 70, d = 70, h = 180;
+    const name = isWorkpiece ? `Phoi_Hop_${idx}` : `Hop_Can_${idx}`;
+    const w = isWorkpiece ? 45 : 70;
+    const d = isWorkpiece ? 45 : 70;
+    const h = isWorkpiece ? 45 : 180;
     // Three.js BoxGeometry(X=w, Y=h_up, Z=d)
     const geometry = new THREE.BoxGeometry(w, h, d);
     const material = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      roughness: 0.45,
+      color: isWorkpiece ? 0x10b981 : 0xf59e0b,
+      roughness: 0.4,
       metalness: 0.15,
       transparent: true,
-      opacity: 0.85
+      opacity: isWorkpiece ? 0.92 : 0.85
     });
     const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(190, h / 2, -100);
+    mesh.position.set(isWorkpiece ? 200 : 190, h / 2, isWorkpiece ? -60 : -100);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.name = `PRIM_${name}`;
     mesh.userData = { workcellIndex: this.workcellObjects.length };
     this.scene.add(mesh);
-    this.workcellObjects.push({ name, kind: 'box', dims: { w, d, h }, mesh, stl_b64: null, auto_center: true });
+    this.workcellObjects.push({
+      name, kind: 'box', dims: { w, d, h }, mesh, stl_b64: null, auto_center: true,
+      is_workpiece: !!isWorkpiece,
+      homePos: mesh.position.clone(),
+      homeQuat: mesh.quaternion.clone()
+    });
     this.updateWorkcellUI();
     this.refreshSafetyEnvelope();
     this.saveWorkcellToServer();
     if (this.app) {
       this.app.updatePickableObjects();
       this.app.selectWorkcellObject(this.workcellObjects.length - 1);
+      if (isWorkpiece) this.app.selectWorkpieceForInteraction?.(this.workcellObjects.length - 1);
       this.app.toast?.(`Đã thêm ${name} (kéo Gizmo để đặt vị trí)`, 'success');
     }
   }
 
-  addPrimitiveCylinder() {
+  addPrimitiveCylinder(isWorkpiece = false) {
     const idx = this.workcellObjects.length + 1;
-    const name = `Tru_Can_${idx}`;
-    const radius = 38, h = 210;
+    const name = isWorkpiece ? `Phoi_Tru_${idx}` : `Tru_Can_${idx}`;
+    const radius = isWorkpiece ? 20 : 38;
+    const h = isWorkpiece ? 55 : 210;
     const geometry = new THREE.CylinderGeometry(radius, radius, h, 28);
     const material = new THREE.MeshStandardMaterial({
-      color: 0xf97316,
-      roughness: 0.4,
+      color: isWorkpiece ? 0x10b981 : 0xf97316,
+      roughness: 0.38,
       metalness: 0.2,
       transparent: true,
-      opacity: 0.85
+      opacity: isWorkpiece ? 0.92 : 0.85
     });
     const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(180, h / 2, -110);
+    mesh.position.set(isWorkpiece ? 200 : 180, h / 2, isWorkpiece ? 60 : -110);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.name = `PRIM_${name}`;
     mesh.userData = { workcellIndex: this.workcellObjects.length };
     this.scene.add(mesh);
-    this.workcellObjects.push({ name, kind: 'cylinder', dims: { radius, h }, mesh, stl_b64: null, auto_center: true });
+    this.workcellObjects.push({
+      name, kind: 'cylinder', dims: { radius, h }, mesh, stl_b64: null, auto_center: true,
+      is_workpiece: !!isWorkpiece,
+      homePos: mesh.position.clone(),
+      homeQuat: mesh.quaternion.clone()
+    });
     this.updateWorkcellUI();
     this.refreshSafetyEnvelope();
     this.saveWorkcellToServer();
     if (this.app) {
       this.app.updatePickableObjects();
       this.app.selectWorkcellObject(this.workcellObjects.length - 1);
+      if (isWorkpiece) this.app.selectWorkpieceForInteraction?.(this.workcellObjects.length - 1);
       this.app.toast?.(`Đã thêm ${name} (kéo Gizmo để đặt vị trí)`, 'success');
     }
   }
@@ -988,9 +1012,10 @@ class STLManager {
 
         if (kind === 'box' && item.dims) {
           const { w = 70, d = 70, h = 180 } = item.dims;
+          const isWp = !!item.is_workpiece;
           const mesh = new THREE.Mesh(
             new THREE.BoxGeometry(w, h, d),
-            new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.15, transparent: true, opacity: 0.85 })
+            new THREE.MeshStandardMaterial({ color: isWp ? 0x10b981 : 0xf59e0b, roughness: 0.45, metalness: 0.15, transparent: true, opacity: isWp ? 0.92 : 0.85 })
           );
           mesh.position.set(pos[0] || 0, pos[2] || 0, -(pos[1] || 0));
           mesh.rotation.set(r(rot[0]), r(rot[2]), r(-(rot[1] || 0)));
@@ -1000,15 +1025,19 @@ class STLManager {
           mesh.name = `PRIM_${item.name || 'box'}`;
           mesh.userData = { workcellIndex: this.workcellObjects.length };
           this.scene.add(mesh);
-          this.workcellObjects.push({ name: item.name || 'Hop_Can', kind: 'box', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true });
+          this.workcellObjects.push({
+            name: item.name || 'Hop_Can', kind: 'box', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true,
+            is_workpiece: isWp, homePos: mesh.position.clone(), homeQuat: mesh.quaternion.clone()
+          });
           continue;
         }
 
         if (kind === 'cylinder' && item.dims) {
           const { radius = 38, h = 210 } = item.dims;
+          const isWp = !!item.is_workpiece;
           const mesh = new THREE.Mesh(
             new THREE.CylinderGeometry(radius, radius, h, 28),
-            new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.4, metalness: 0.2, transparent: true, opacity: 0.85 })
+            new THREE.MeshStandardMaterial({ color: isWp ? 0x10b981 : 0xf97316, roughness: 0.4, metalness: 0.2, transparent: true, opacity: isWp ? 0.92 : 0.85 })
           );
           mesh.position.set(pos[0] || 0, pos[2] || 0, -(pos[1] || 0));
           mesh.rotation.set(r(rot[0]), r(rot[2]), r(-(rot[1] || 0)));
@@ -1018,7 +1047,10 @@ class STLManager {
           mesh.name = `PRIM_${item.name || 'cyl'}`;
           mesh.userData = { workcellIndex: this.workcellObjects.length };
           this.scene.add(mesh);
-          this.workcellObjects.push({ name: item.name || 'Tru_Can', kind: 'cylinder', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true });
+          this.workcellObjects.push({
+            name: item.name || 'Tru_Can', kind: 'cylinder', dims: item.dims, mesh, stl_b64: null, stl_file: null, auto_center: true,
+            is_workpiece: isWp, homePos: mesh.position.clone(), homeQuat: mesh.quaternion.clone()
+          });
           continue;
         }
 
@@ -1068,8 +1100,14 @@ class STLManager {
             mesh: mesh,
             stl_file: item.stl_file || null,
             stl_b64: item.stl_file ? null : (item.stl_b64 || null),
-            auto_center: !!item.auto_center
+            auto_center: !!item.auto_center,
+            is_workpiece: !!item.is_workpiece,
+            homePos: mesh.position.clone(),
+            homeQuat: mesh.quaternion.clone()
           });
+          if (item.is_workpiece && mesh.material) {
+            mesh.material.color.setHex(0x10b981);
+          }
         } catch (err) {
           console.warn('Failed to restore workcell object:', item.name, err);
         }
@@ -1144,16 +1182,114 @@ class STLManager {
     reader.readAsArrayBuffer(file);
   }
 
+  importWorkpieceSTL(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const stlB64 = this._arrayBufferToBase64(e.target.result);
+        const geometry = this.loader.parse(e.target.result);
+        geometry.rotateX(-Math.PI / 2);
+        geometry.computeVertexNormals();
+        geometry.computeBoundingBox();
+        const bb = geometry.boundingBox;
+        // Center X/Z and place bottom at Y=0
+        if (bb) {
+          const cx = (bb.min.x + bb.max.x) * 0.5;
+          const cz = (bb.min.z + bb.max.z) * 0.5;
+          geometry.translate(-cx, -bb.min.y, -cz);
+        }
+        const material = new THREE.MeshStandardMaterial({
+          color: 0x10b981,
+          roughness: 0.4,
+          metalness: 0.2,
+          transparent: true,
+          opacity: 0.92
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(200, 0, 0);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.name = `WP_${file.name}`;
+        const idx = this.workcellObjects.length;
+        mesh.userData = { workcellIndex: idx };
+        this.scene.add(mesh);
+        this.workcellObjects.push({
+          name: file.name, kind: 'stl', mesh, stl_b64: stlB64, auto_center: true,
+          is_workpiece: true, homePos: mesh.position.clone(), homeQuat: mesh.quaternion.clone()
+        });
+        this.updateWorkcellUI();
+        this.refreshSafetyEnvelope();
+        this.saveWorkcellToServer();
+        if (this.app) {
+          this.app.updatePickableObjects();
+          this.app.selectWorkcellObject(idx);
+          this.app.selectWorkpieceForInteraction?.(idx);
+          this.app.toast?.(`📦 Đã nạp Phôi STL "${file.name}"`, 'success');
+        }
+      } catch (err) {
+        alert("Lỗi đọc file STL: " + err.message);
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  snapshotWorkpieceHomePoses() {
+    this.workcellObjects.forEach(o => {
+      if (!o.is_workpiece || !o.mesh) return;
+      if (o.mesh.parent === this.scene) {
+        o.homePos = o.mesh.position.clone();
+        o.homeQuat = o.mesh.quaternion.clone();
+      }
+    });
+  }
+
+  restoreWorkpieceHomePoses() {
+    this.workcellObjects.forEach(o => {
+      if (!o.is_workpiece || !o.mesh) return;
+      if (o.mesh.parent !== this.scene) {
+        this.scene.add(o.mesh);
+      }
+      if (o.homePos) o.mesh.position.copy(o.homePos);
+      if (o.homeQuat) o.mesh.quaternion.copy(o.homeQuat);
+      o.mesh.updateMatrixWorld(true);
+    });
+  }
+
   updateWorkcellUI() {
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    const wpList = document.getElementById('workpiece-objects-list');
+    if (wpList) {
+      const workpieces = this.workcellObjects.map((o, i) => ({ o, i })).filter(x => x.o.is_workpiece);
+      if (workpieces.length === 0) {
+        wpList.innerHTML = 'Chưa có Phôi/Vật thao tác. Bấm + Hộp / + Trụ / + STL ở trên.';
+      } else {
+        wpList.innerHTML = workpieces.map(({ o: obj, i: idx }) => `
+          <div class="obstacle-row" style="border-color:rgba(16,185,129,0.3);">
+            <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+              <span class="obstacle-badge" style="background:rgba(16,185,129,0.2);color:#34d399;">PHÔI</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:105px;color:var(--text-main);">${esc(obj.name)}</span>
+            </div>
+            <div style="display:flex;gap:3px;flex-shrink:0;">
+              <button class="btn btn-primary" style="padding:2px 6px;font-size:10px;" onclick="window.app.selectWorkpieceForInteraction(${idx})" title="Hiện Tool tại phôi này & lập trình quỹ đạo">🎯 Tool</button>
+              <button class="btn" style="padding:2px 5px;font-size:10px;" onclick="window.app.selectWorkcellObject(${idx})">Chỉnh</button>
+              <button class="btn btn-danger" style="padding:2px 5px;font-size:10px;" onclick="window.stlManager.removeWorkcellObject(${idx})">✕</button>
+            </div>
+          </div>
+        `).join('');
+      }
+    }
+
     const list = document.getElementById('workcell-objects-list');
     if (!list) return;
-    if (this.workcellObjects.length === 0) {
+    const obstaclesOnly = this.workcellObjects.map((o, i) => ({ o, i })).filter(x => !x.o.is_workpiece);
+    if (obstaclesOnly.length === 0) {
       list.innerHTML = "Chưa có vật cản nào được nạp.";
       return;
     }
 
-    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    list.innerHTML = this.workcellObjects.map((obj, idx) => {
+    list.innerHTML = obstaclesOnly.map(({ o: obj, i: idx }) => {
       const tag = obj.kind === 'cylinder' ? '<span class="obstacle-badge prim">TRỤ</span>'
                 : obj.kind === 'box' ? '<span class="obstacle-badge prim">HỘP</span>'
                 : '<span class="obstacle-badge">STL</span>';
@@ -1188,133 +1324,157 @@ class STLManager {
   }
 
   /**
-   * Scans ALL Workcell objects (primitive Boxes, Cylinders, and STL voxel sub-boxes)
+   * Builds a collision obstacle dict in Robotics Z-up (mm) for a single workcell object.
+   */
+  _buildCollisionDict(obj) {
+    if (!obj || !obj.mesh) return null;
+    obj.mesh.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj.mesh);
+    const bMin = [
+      Math.round(box.min.x * 10) / 10,
+      Math.round(-box.max.z * 10) / 10,
+      Math.round(box.min.y * 10) / 10
+    ];
+    const bMax = [
+      Math.round(box.max.x * 10) / 10,
+      Math.round(-box.min.z * 10) / 10,
+      Math.round(box.max.y * 10) / 10
+    ];
+
+    if (obj.kind === 'cylinder' && obj.dims) {
+      const scR = Math.max(obj.mesh.scale.x || 1.0, obj.mesh.scale.z || 1.0);
+      return {
+        name: obj.name,
+        type: 'cylinder',
+        is_workpiece: !!obj.is_workpiece,
+        center: [
+          Math.round(obj.mesh.position.x * 10) / 10,
+          Math.round(-obj.mesh.position.z * 10) / 10,
+          bMin[2]
+        ],
+        radius: Math.round(obj.dims.radius * scR * 10) / 10,
+        z_min: bMin[2],
+        z_max: bMax[2],
+        min: bMin,
+        max: bMax
+      };
+    }
+
+    if (obj.kind === 'box') {
+      const hasRot = Math.abs(obj.mesh.rotation.x) > 1e-3 || Math.abs(obj.mesh.rotation.y) > 1e-3 || Math.abs(obj.mesh.rotation.z) > 1e-3;
+      if (hasRot && obj.dims) {
+        // Send exact 3D Oriented Bounding Box (OBB) in Robotics Z-up coordinates!
+        const { w = 70, d = 70, h = 180 } = obj.dims;
+        const hx = (w * (obj.mesh.scale.x || 1)) / 2;
+        const hy = (d * (obj.mesh.scale.z || 1)) / 2;
+        const hz = (h * (obj.mesh.scale.y || 1)) / 2;
+        const q = obj.mesh.quaternion;
+        const axX = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+        const axY = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+        const axZ = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+        const toRobArr = (v) => [Math.round(v.x * 10000) / 10000, Math.round(-v.z * 10000) / 10000, Math.round(v.y * 10000) / 10000];
+        return {
+          name: obj.name,
+          type: 'obb',
+          is_workpiece: !!obj.is_workpiece,
+          center: [
+            Math.round(obj.mesh.position.x * 10) / 10,
+            Math.round(-obj.mesh.position.z * 10) / 10,
+            Math.round(obj.mesh.position.y * 10) / 10
+          ],
+          half_extents: [Math.round(hx * 10) / 10, Math.round(hy * 10) / 10, Math.round(hz * 10) / 10],
+          axes: [toRobArr(axX), toRobArr(axY), toRobArr(axZ)],
+          min: bMin,
+          max: bMax
+        };
+      }
+      return {
+        name: obj.name,
+        type: 'box',
+        is_workpiece: !!obj.is_workpiece,
+        min: bMin,
+        max: bMax
+      };
+    }
+
+    const matWorld = obj.mesh.matrixWorld;
+    const geom = obj.mesh.geometry;
+
+    if (geom && geom.attributes && geom.attributes.position) {
+      const posAttr = geom.attributes.position;
+      const v = new THREE.Vector3();
+      const totalVerts = posAttr.count;
+      const stride = totalVerts > 4000 ? Math.floor(totalVerts / 2000) : 1;
+
+      const buildCells = (stepMm) => {
+        const cellMap = new Map();
+        for (let idx = 0; idx < totalVerts; idx += stride) {
+          v.fromBufferAttribute(posAttr, idx).applyMatrix4(matWorld);
+          const rx = v.x;
+          const ry = -v.z;
+          const rz = v.y;
+          const cx = Math.floor(rx / stepMm);
+          const cy = Math.floor(ry / stepMm);
+          const cz = Math.floor(rz / stepMm);
+          const key = `${cx},${cy},${cz}`;
+          if (!cellMap.has(key)) {
+            cellMap.set(key, {
+              min: [cx * stepMm, cy * stepMm, cz * stepMm],
+              max: [(cx + 1) * stepMm, (cy + 1) * stepMm, (cz + 1) * stepMm]
+            });
+          }
+        }
+        return Array.from(cellMap.values());
+      };
+
+      let subBoxes = buildCells(40.0);
+      if (subBoxes.length > 250) {
+        subBoxes = buildCells(65.0);
+      }
+      return {
+        name: obj.name,
+        type: 'stl',
+        is_workpiece: !!obj.is_workpiece,
+        min: bMin,
+        max: bMax,
+        sub_boxes: subBoxes
+      };
+    }
+
+    return {
+      name: obj.name,
+      type: 'box',
+      is_workpiece: !!obj.is_workpiece,
+      min: bMin,
+      max: bMax
+    };
+  }
+
+  /**
+   * Returns static workcell obstacles (boxes, cylinders, STL voxel sub-boxes)
    * in Robotics Z-up (mm).
    */
   getWorkcellObstaclesAABB() {
     const obstacles = [];
-
     this.workcellObjects.forEach((obj) => {
-      if (!obj.mesh) return;
-      obj.mesh.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(obj.mesh);
-      const bMin = [
-        Math.round(box.min.x * 10) / 10,
-        Math.round(-box.max.z * 10) / 10,
-        Math.round(box.min.y * 10) / 10
-      ];
-      const bMax = [
-        Math.round(box.max.x * 10) / 10,
-        Math.round(-box.min.z * 10) / 10,
-        Math.round(box.max.y * 10) / 10
-      ];
-
-      if (obj.kind === 'cylinder' && obj.dims) {
-        const scR = Math.max(obj.mesh.scale.x || 1.0, obj.mesh.scale.z || 1.0);
-        obstacles.push({
-          name: obj.name,
-          type: 'cylinder',
-          center: [
-            Math.round(obj.mesh.position.x * 10) / 10,
-            Math.round(-obj.mesh.position.z * 10) / 10,
-            bMin[2]
-          ],
-          radius: Math.round(obj.dims.radius * scR * 10) / 10,
-          z_min: bMin[2],
-          z_max: bMax[2],
-          min: bMin,
-          max: bMax
-        });
-        return;
-      }
-
-      if (obj.kind === 'box') {
-        const hasRot = Math.abs(obj.mesh.rotation.x) > 1e-3 || Math.abs(obj.mesh.rotation.y) > 1e-3 || Math.abs(obj.mesh.rotation.z) > 1e-3;
-        if (hasRot && obj.dims) {
-          // Send exact 3D Oriented Bounding Box (OBB) in Robotics Z-up coordinates!
-          const { w = 70, d = 70, h = 180 } = obj.dims;
-          const hx = (w * (obj.mesh.scale.x || 1)) / 2;
-          const hy = (d * (obj.mesh.scale.z || 1)) / 2;
-          const hz = (h * (obj.mesh.scale.y || 1)) / 2;
-          const q = obj.mesh.quaternion;
-          const axX = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
-          const axY = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
-          const axZ = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
-          const toRobArr = (v) => [Math.round(v.x * 10000) / 10000, Math.round(-v.z * 10000) / 10000, Math.round(v.y * 10000) / 10000];
-          obstacles.push({
-            name: obj.name,
-            type: 'obb',
-            center: [
-              Math.round(obj.mesh.position.x * 10) / 10,
-              Math.round(-obj.mesh.position.z * 10) / 10,
-              Math.round(obj.mesh.position.y * 10) / 10
-            ],
-            half_extents: [Math.round(hx * 10) / 10, Math.round(hy * 10) / 10, Math.round(hz * 10) / 10],
-            axes: [toRobArr(axX), toRobArr(axY), toRobArr(axZ)],
-            min: bMin,
-            max: bMax
-          });
-          return;
-        }
-        obstacles.push({
-          name: obj.name,
-          type: 'box',
-          min: bMin,
-          max: bMax
-        });
-        return;
-      }
-
-      const matWorld = obj.mesh.matrixWorld;
-      const geom = obj.mesh.geometry;
-
-      if (geom && geom.attributes && geom.attributes.position) {
-        const posAttr = geom.attributes.position;
-        const v = new THREE.Vector3();
-        const totalVerts = posAttr.count;
-        const stride = totalVerts > 4000 ? Math.floor(totalVerts / 2000) : 1;
-
-        const buildCells = (stepMm) => {
-          const cellMap = new Map();
-          for (let idx = 0; idx < totalVerts; idx += stride) {
-            v.fromBufferAttribute(posAttr, idx).applyMatrix4(matWorld);
-            const rx = v.x;
-            const ry = -v.z;
-            const rz = v.y;
-            const cx = Math.floor(rx / stepMm);
-            const cy = Math.floor(ry / stepMm);
-            const cz = Math.floor(rz / stepMm);
-            const key = `${cx},${cy},${cz}`;
-            if (!cellMap.has(key)) {
-              cellMap.set(key, {
-                min: [cx * stepMm, cy * stepMm, cz * stepMm],
-                max: [(cx + 1) * stepMm, (cy + 1) * stepMm, (cz + 1) * stepMm]
-              });
-            }
-          }
-          return Array.from(cellMap.values());
-        };
-
-        let subBoxes = buildCells(40.0);
-        if (subBoxes.length > 250) {
-          subBoxes = buildCells(65.0);
-        }
-        obstacles.push({
-          name: obj.name,
-          type: 'stl',
-          min: bMin,
-          max: bMax,
-          sub_boxes: subBoxes
-        });
-      } else {
-        obstacles.push({
-          name: obj.name,
-          type: 'box',
-          min: bMin,
-          max: bMax
-        });
-      }
+      if (!obj.mesh || obj.is_workpiece) return;
+      const d = this._buildCollisionDict(obj);
+      if (d) obstacles.push(d);
     });
     return obstacles;
+  }
+
+  /**
+   * Returns workpiece objects (`is_workpiece: true`) in Robotics Z-up (mm)
+   * for state-aware pick/place collision checking & avoidance.
+   */
+  getWorkcellWorkpiecesAABB() {
+    const workpieces = [];
+    this.workcellObjects.forEach((obj) => {
+      if (!obj.mesh || !obj.is_workpiece) return;
+      const d = this._buildCollisionDict(obj);
+      if (d) workpieces.push(d);
+    });
+    return workpieces;
   }
 }
